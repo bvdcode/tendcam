@@ -1,6 +1,6 @@
 # tendcam
 
-An asyncio client for Tend TC cameras. It handles camera selection,
+An asyncio client for Tend TC cameras. It handles broker signaling, camera selection,
 UDP video transport, RTP reception and H.264 frame assembly.
 
 ## Development
