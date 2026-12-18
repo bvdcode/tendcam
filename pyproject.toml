@@ -12,6 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Vadim Belov" }]
 dependencies = [
+  "aiohttp>=3.12,<4",
   "cryptography>=42",
 ]
 
