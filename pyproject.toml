@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm[simple]>=10,<11"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tendcam"
+dynamic = ["version"]
+description = "Async Python client for live video from Tend TC cameras"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vadim Belov" }]
+dependencies = [
+  "cryptography>=42",
+]
+
+[project.urls]
+Repository = "https://github.com/bvdcode/tendcam"
+Issues = "https://github.com/bvdcode/tendcam/issues"
+
+[project.optional-dependencies]
+test = [
+  "mypy>=2.3,<3",
+  "pytest>=9,<10",
+  "pytest-asyncio>=1.4,<2",
+  "ruff>=0.16,<0.17",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tendcam = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["src/tendcam", "tests"]
+
+[[tool.mypy.overrides]]
+module = "tendcam.*"
+disallow_any_explicit = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "E", "F", "I", "RUF", "SIM", "UP"]
