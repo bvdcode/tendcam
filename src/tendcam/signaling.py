@@ -16,9 +16,9 @@ from .protocol import (
     _CXS_HEADER,
     _MAX_CXS_PACKET,
     CxsPacket,
+    MediaOffer,
     TendCamera,
     TendStreamError,
-    VideoOffer,
     encode_cxs_packet,
     load_properties,
     store_properties,
@@ -30,9 +30,13 @@ _LOGIN_PORT = 5104
 _COMMAND_TIMEOUT = 5
 
 
+class TendSignalingTimeout(TendStreamError):
+    """The camera did not reply to a signaling request in time."""
+
+
 @dataclass(frozen=True, slots=True)
 class TendConfig:
-    """Partner identifier and TLS context used for broker connections."""
+    """Connection settings shared by camera sessions."""
 
     partner_id: str
     ssl_context: SSLContext
@@ -51,7 +55,7 @@ class CxsConnection:
         self.properties: dict[str, str] = {}
         self._keepalive_task: asyncio.Task[None] | None = None
         self._read_task: asyncio.Task[None] | None = None
-        self._replies: list[tuple[bytes, asyncio.Future[CxsPacket]]] = []
+        self._replies: list[tuple[Callable[[bytes], bool], asyncio.Future[CxsPacket]]] = []
         self._on_lost = on_lost
         self._lost = False
 
@@ -160,8 +164,8 @@ class CxsConnection:
         try:
             while True:
                 packet, _ = await self._next(None)
-                for prefix, reply in self._replies:
-                    if not reply.done() and packet.body.startswith(prefix):
+                for matches, reply in self._replies:
+                    if not reply.done() and matches(packet.body):
                         reply.set_result(packet)
                         break
         except (OSError, TendStreamError):
@@ -188,11 +192,24 @@ class CxsConnection:
         return correlation
 
     async def request(
-        self, command: str, destination: str, reply_prefix: bytes, wait_seconds: float = 15
+        self,
+        command: str,
+        destination: str,
+        reply_prefix: bytes,
+        wait_seconds: float = 15,
+        *,
+        session_id: str | None = None,
     ) -> tuple[str, CxsPacket]:
-        """Send a camera command and wait for the reply that starts with reply_prefix."""
+        """Match the command and, for audio, the exact session field."""
+        session_field = f"|{session_id}|".encode() if session_id is not None else None
+
+        def matches(body: bytes) -> bool:
+            return body.startswith(reply_prefix) and (
+                session_field is None or session_field in body
+            )
+
         reply: asyncio.Future[CxsPacket] = asyncio.get_running_loop().create_future()
-        entry = (reply_prefix, reply)
+        entry = (matches, reply)
         # Register before sending, so a fast reply cannot slip past the read loop.
         self._replies.append(entry)
         try:
@@ -200,7 +217,7 @@ class CxsConnection:
             async with asyncio.timeout(wait_seconds):
                 return correlation, await reply
         except TimeoutError as error:
-            raise TendStreamError("Tend camera did not reply in time") from error
+            raise TendSignalingTimeout("Tend camera did not reply in time") from error
         finally:
             self._replies.remove(entry)
 
@@ -238,14 +255,38 @@ class CxsConnection:
         self.close_transport()
 
 
-async def request_video(connection: CxsConnection, camera: TendCamera) -> VideoOffer:
+async def request_video(connection: CxsConnection, camera: TendCamera) -> MediaOffer:
     """Ask the camera for a Tend video session."""
     correlation, response = await connection.request(
         f"require-video-send|{camera.device_id}|9|",
         camera.destination,
         b"accept-video-receive|",
     )
-    match = re.search(rb"rtp://([^:/]+):(\d+)", response.source)
+    return _offer(camera, correlation, response)
+
+
+async def request_audio(
+    connection: CxsConnection, camera: TendCamera, session_id: str
+) -> MediaOffer:
+    """Allocate a separate audio path over the active camera connection."""
+    correlation, response = await connection.request(
+        f"require-audio-send|{camera.device_id}|{session_id}|9|",
+        camera.destination,
+        b"accept-audio-receive|",
+        session_id=session_id,
+    )
+    return _offer(camera, correlation, response)
+
+
+def _offer(camera: TendCamera, correlation: str, response: CxsPacket) -> MediaOffer:
+    match = re.search(rb"rtp://([^:/\s\x00]+):(\d+)(?![\w.+-])", response.source)
     if match is None:
-        raise TendStreamError("Tend video offer has no relay endpoint")
-    return VideoOffer(match[1].decode(), int(match[2]), camera.aes_key, correlation)
+        raise TendStreamError("Tend offer has no relay endpoint")
+    try:
+        host = match[1].decode().encode("idna").decode("ascii")
+        port = int(match[2])
+    except ValueError as error:
+        raise TendStreamError("Invalid Tend relay endpoint") from error
+    if not 1 <= port <= 65535:
+        raise TendStreamError("Invalid Tend relay port")
+    return MediaOffer(host, port, camera.aes_key, correlation)
