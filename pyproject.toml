@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tendcam"
 dynamic = ["version"]
-description = "Async Python client for live video from Tend TC cameras"
+description = "Async Python client for live video and two-way audio on Tend TC cameras"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

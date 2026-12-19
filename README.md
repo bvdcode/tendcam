@@ -1,7 +1,8 @@
 # tendcam
 
 An unofficial asyncio client for Tend TC cameras. It shares one camera session
-between local HTTP readers and delivers the original H.264 video.
+between local HTTP and RTSP readers. The default HTTP source delivers the
+original H.264 video.
 
 ## Live video
 
@@ -39,6 +40,22 @@ before opening the URL.
 If preparing the target fails, raise `TendSourceError(error, retry_after=seconds)`
 from the callback to preserve the service's retry delay. The stream waits at
 least 30 seconds before trying to prepare the target again.
+
+## Two-way audio
+
+Use `await stream.source_url(audio=True)` for an RTSP source on loopback.
+An ONVIF backchannel client such as go2rtc can negotiate the camera and
+microphone tracks over TCP. Both use G.711 µ-law at 8 kHz. Clients without
+the backchannel request receive H.264 only.
+
+An audio subscription starts when the first client selects an audio track.
+The speaker opens only after receiving camera audio and microphone samples.
+One microphone can talk at a time. Audio uses the same network policy as video,
+including relay connections unless `lan_only=True` is set.
+
+Use `await stream.close_source(audio=True)` to disconnect the RTSP readers
+without interrupting HTTP viewers. `await stream.close()` releases both sources
+and the camera session.
 
 ## Development
 

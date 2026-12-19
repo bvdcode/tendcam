@@ -1,17 +1,22 @@
 """Failure and cancellation coverage for camera connection ownership."""
 
 import asyncio
+import struct
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from tendcam.protocol import (
+    CxsPacket,
     MediaOffer,
     TendCameraTarget,
     TendStreamError,
+    encode_cxs_packet,
+    store_properties,
 )
 from tendcam.session import TendSession
+from tendcam.stream import TendLiveStream
 from tests.tend import TEND_CONFIG
 
 
@@ -27,6 +32,78 @@ def connection() -> Generator[MagicMock, None, None]:
             "alias:mac2,AES=0123456789abcdef+GSN=door-1+LIP=192.0.2.2"
         }
         yield connection
+
+
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("host", [b"\xff", b"relay..example"])
+async def test_invalid_relay_encoding_follows_stream_startup_policy(
+    connection: MagicMock, preload: bool, host: bytes
+) -> None:
+    packet = CxsPacket(411, source=b"rtp://" + host + b":5000")
+    connection.request = AsyncMock(return_value=("id", packet))
+    live = TendLiveStream(
+        AsyncMock(return_value=TendCameraTarget(opener_serial="door-1")),
+        AsyncMock(return_value="token"),
+        config=TEND_CONFIG,
+    )
+    try:
+        if preload:
+            assert await live.prepare_for_playback(preload_enabled=lambda: True)
+            assert live._opening is not None
+            with pytest.raises(TendStreamError):
+                await live._opening.task
+            assert await live.prepare_for_playback(preload_enabled=lambda: True)
+        else:
+            with pytest.raises(TendStreamError):
+                await live.prepare_for_playback()
+        connection.request.assert_awaited_once()
+        connection.aclose.assert_awaited_once()
+    finally:
+        await live.close()
+
+
+async def test_invalid_session_data_is_sanitized_and_delays_retries() -> None:
+    wake = AsyncMock(return_value=TendCameraTarget(opener_serial="door-1"))
+    live = TendLiveStream(wake, AsyncMock(return_value="token"), config=TEND_CONFIG)
+    try:
+        with patch.object(TendSession, "open", side_effect=ValueError("private")):
+            with pytest.raises(TendStreamError, match="Invalid camera session data") as error:
+                await live.prepare_for_playback()
+            assert "private" not in str(error.value)
+            assert await live.prepare_for_playback(preload_enabled=lambda: True)
+        wake.assert_awaited_once()
+    finally:
+        await live.close()
+
+
+async def test_invalid_cxs_session_options_share_preload_cooldown() -> None:
+    redirect = asyncio.StreamReader()
+    redirect.feed_data(encode_cxs_packet(CxsPacket(519, b"redirectHost=broker.example")))
+    broker = asyncio.StreamReader()
+    body = store_properties({"sid": "test", "device-info-list": "alias:mac,GSN=door-1"})
+    reply = bytearray(encode_cxs_packet(CxsPacket(519, body)))
+    struct.pack_into("<H", reply, 4, 15)
+    broker.feed_data(reply)
+    writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    wake = AsyncMock(return_value=TendCameraTarget(opener_serial="door-1"))
+    token = AsyncMock(return_value="token")
+    live = TendLiveStream(wake, token, config=TEND_CONFIG)
+    try:
+        with patch(
+            "tendcam.signaling.asyncio.open_connection",
+            side_effect=[(redirect, writer), (broker, writer)],
+        ):
+            assert await live.prepare_for_playback(preload_enabled=lambda: True)
+            assert live._opening is not None
+            with pytest.raises(TendStreamError, match="Invalid CXS packet options"):
+                await live._opening.task
+            with pytest.raises(TendStreamError, match="prepare for live video"):
+                await live.prepare_for_playback()
+        wake.assert_awaited_once()
+        token.assert_awaited_once()
+        writer.wait_closed.assert_awaited_once()
+    finally:
+        await live.close()
 
 
 @pytest.fixture
