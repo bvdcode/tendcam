@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.padding import PKCS7
 from tendcam.audio import Talkback, TendAudio
 from tendcam.frames import RtpRecord
 from tendcam.media import MediaTransport, _Channel
+from tendcam.packets import RtpTrack, microphone_samples
 from tendcam.playout import AudioFrame, AudioPlayout
 from tendcam.protocol import (
     CxsPacket,
@@ -24,6 +25,8 @@ from tendcam.protocol import (
     register_packet,
 )
 from tendcam.signaling import CxsConnection, request_audio
+from tendcam.stream import TendLiveStream
+from tests.rtsp import RtspViewers
 from tests.tend import TEND_CONFIG, audio_packet, candidates
 
 CAMERA = TendCamera("alias", "alias:camera", "0123456789abcdef", "192.168.1.27")
@@ -660,3 +663,48 @@ async def test_late_offer_cannot_complete_a_new_audio_request() -> None:
     finally:
         reader.feed_eof()
         await connection.aclose()
+
+
+async def test_rtsp_audio_round_trip_over_negotiated_relay(
+    live: TendLiveStream, open_session: AsyncMock
+) -> None:
+    relay = ("198.51.100.2", 7000)
+    voice = bytes(range(160))
+    sent = asyncio.Event()
+    media = MagicMock()
+
+    def send(data: bytes, peer: tuple[str, int]) -> None:
+        if data.endswith(voice + bytes(4)) and peer == relay:
+            sent.set()
+
+    async def connect(transport: MediaTransport) -> None:
+        transport.channels = [_Channel(media, 5000, False), _Channel(MagicMock(), 5001, True)]
+        transport._relay_ip = relay[0]
+        transport.on_datagram(False, _sdnk(5, b"\x01"), relay)
+        transport.on_datagram(True, _sdnk(5, b"\x01"), (relay[0], relay[1] + 1))
+        transport.on_datagram(False, audio_packet(1), relay)
+
+    media.sendto.side_effect = send
+    connection = MagicMock(command=AsyncMock())
+    audio = TendAudio(connection, CAMERA, lan_only=False)
+    open_session.return_value.audio = audio
+    offer = MediaOffer("relay.example", 30000, CAMERA.aes_key, "id")
+    try:
+        with (
+            patch("tendcam.audio.request_audio", return_value=offer),
+            patch.object(MediaTransport, "punch", connect),
+        ):
+            async with RtspViewers() as viewers:
+                url = await live.source_url(audio=True)
+                client = await viewers.play(url, tracks=("audio", "speaker"))
+                channel, packet = await asyncio.wait_for(client.packet(), 1)
+                assert channel == 0 and microphone_samples(packet) == bytes([1]) * 160
+                media.sendto.assert_not_called()
+                client.writer.write(next(RtpTrack(2).audio(voice)))
+                await asyncio.wait_for(sent.wait(), 1)
+                await live.close_source(audio=True)
+                await audio.close()
+                media.close.assert_called_once()
+                open_session.assert_awaited_once()
+    finally:
+        await audio.close()

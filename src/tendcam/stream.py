@@ -1,29 +1,34 @@
-"""Share a camera session through an aiohttp loopback video source."""
+"""Share one camera session between local HTTP and RTSP viewers."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import secrets
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from time import monotonic
 
-from aiohttp import ClientError, web
+from aiohttp import web
 
+from .http_video import HttpVideoServer
+from .packets import VideoFrame, nals
 from .protocol import CameraTargetSupplier, TendCameraTarget, TendStreamError
+from .rtp import VIDEO_CLOCK_RATE
+from .rtsp import RtspClient, RtspServer
 from .session import TendSession
 from .signaling import TendConfig
+from .viewer import Viewer
 
 _LOGGER = logging.getLogger(__name__)
 _IDLE_SECONDS = 60
 _FRAME_TIMEOUT = 30
-_SHUTDOWN_TIMEOUT = 0.1
 _PREPARATION_RETRY_DELAY = 30.0
+_OPEN_TIMEOUT = 60.0
 
 
 class TendSourceError(TendStreamError):
-    """A target or token supplier failed, optionally with a retry delay in seconds."""
+    """A camera or credential supplier failed before the stream could open."""
 
     def __init__(self, cause: Exception, *, retry_after: float | None = None) -> None:
         super().__init__(type(cause).__name__)
@@ -34,48 +39,41 @@ def _error_category(error: Exception) -> str:
     return str(error) if isinstance(error, TendSourceError) else type(error).__name__
 
 
-def _nals(data: bytes) -> list[tuple[int, bytes]]:
-    starts: list[tuple[int, int]] = []
-    index = data.find(b"\x00\x00\x01")
-    while index != -1:
-        starts.append((index - 1, 4) if index and data[index - 1] == 0 else (index, 3))
-        index = data.find(b"\x00\x00\x01", index + 3)
-    units: list[tuple[int, bytes]] = []
-    for position, (start, prefix) in enumerate(starts):
-        end = starts[position + 1][0] if position + 1 < len(starts) else len(data)
-        if end > start + prefix:
-            units.append((data[start + prefix] & 0x1F, data[start:end]))
-    return units
+@dataclass(slots=True)
+class _Playback:
+    """Follow a single player's current preload preference and activity."""
+
+    preload_enabled: Callable[[], bool] | None = None
+    active: Callable[[], bool] | None = None
+
+    @property
+    def preloading(self) -> bool:
+        return self.preload_enabled is not None and self.preload_enabled()
 
 
-class _Viewer:
-    def __init__(self) -> None:
-        self.frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=60)
-        self.ready = False
-        self.ended = False
+@dataclass(slots=True)
+class _Opening:
+    """One camera startup shared by every reader waiting for the session."""
 
-    def put(self, frame: bytes) -> None:
-        if self.ended:
-            return
-        if self.frames.full():
-            self.frames.get_nowait()
-        self.frames.put_nowait(frame)
+    task: asyncio.Task[None]
+    keep_alive: Callable[[], bool]
+    waiters: int = 0
 
-    def end(self) -> None:
-        self.put(b"")
-        self.ended = True
+    async def join(self) -> None:
+        """Let a departing reader cancel only an otherwise unwanted startup."""
+        self.waiters += 1
+        try:
+            await asyncio.shield(self.task)
+        finally:
+            self.waiters -= 1
+            if not self.waiters and not self.task.done() and not self.keep_alive():
+                await self.cancel()
 
-    def feed(self, frame: bytes, types: set[int], *, sps: bytes | None, pps: bytes | None) -> None:
-        """Start a consumer at a keyframe with the current decoder parameters."""
-        if not self.ready:
-            if 5 not in types or sps is None or pps is None:
-                return
-            if 7 not in types:
-                self.put(sps)
-            if 8 not in types:
-                self.put(pps)
-            self.ready = True
-        self.put(frame)
+    async def cancel(self) -> None:
+        """Finish releasing the transport before starting another session."""
+        if not self.task.cancelling():
+            self.task.cancel()
+        await asyncio.wait((self.task,))
 
 
 class TendLiveStream:
@@ -109,14 +107,22 @@ class TendLiveStream:
         self._fallback_target_supplier = fallback_target_supplier
         self._lan_only = lan_only
         self._token_supplier = token_supplier
-        self._runner: web.AppRunner | None = None
-        self._url: str | None = None
+        self._http = HttpVideoServer(self._handle_http)
+        self._rtsp = RtspServer(self._handle_rtsp, self._can_play)
         self._server_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
+        self._playbacks: dict[bool, _Playback] = {}
+        self._reconnect_until = 0.0
+        self._fast_retry_used = False
+        self._opening: _Opening | None = None
         self._session: TendSession | None = None
-        self._viewers: set[_Viewer] = set()
+        self._frame_timer: asyncio.TimerHandle | None = None
+        self._frame_deadline = 0.0
+        self._keyframe_deadline = 0.0
+        self._viewers: set[Viewer] = set()
         self._sps: bytes | None = None
         self._pps: bytes | None = None
+        self._picture_timestamp: int | None = None
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -127,31 +133,23 @@ class TendLiveStream:
         """Return the last complete frame retained for a preview-enabled camera."""
         return self._snapshot_frame
 
-    async def source_url(self) -> str:
-        """Start a loopback-only server with an unguessable stream path."""
+    async def source_url(self, *, audio: bool = False) -> str:
+        """Start only the requested loopback source, without opening the camera."""
         async with self._server_lock:
             if self._closed:
                 raise TendStreamError("Camera stream is closed")
-            if self._url is None:
-                path = "/" + secrets.token_urlsafe(24) + ".h264"
-                app = web.Application()
-                app.router.add_get(path, self._handle_client)
-                runner = web.AppRunner(
-                    app,
-                    access_log=None,
-                    handler_cancellation=True,
-                    shutdown_timeout=_SHUTDOWN_TIMEOUT,
-                )
-                try:
-                    await runner.setup()
-                    site = web.TCPSite(runner, "127.0.0.1", 0)
-                    await site.start()
-                    self._url = f"{site.name}{path}"
-                    self._runner = runner
-                finally:
-                    if self._url is None:
-                        await runner.cleanup()
-            return self._url
+            server = self._rtsp if audio else self._http
+            return await server.url()
+
+    async def close_source(self, *, audio: bool) -> None:
+        """Retire one local source while the other remains available."""
+        async with self._server_lock:
+            self._playbacks.pop(audio, None)
+            server = self._rtsp if audio else self._http
+            await server.close()
+            opening = self._opening
+            if opening is not None and not opening.waiters and not opening.keep_alive():
+                await opening.cancel()
 
     def _report(self, event: str, value: str | int | float | None = None) -> None:
         if self._on_diagnostic is not None:
@@ -160,81 +158,178 @@ class TendLiveStream:
             except Exception as error:
                 _LOGGER.debug("Camera diagnostic callback failed: %s", type(error).__name__)
 
-    async def _subscribe(self) -> _Viewer:
+    async def _subscribe(self, *, video: bool = True) -> Viewer:
+        opening = await self._session_opening(video=video)
+        if opening is not None:
+            await opening.join()
+        if self._closed or self._session is None or self._session.ended:
+            raise TendStreamError("Camera stream is closed")
+        self._cancel_idle_close()
+        self._report_media_path()
+        viewer = Viewer(video=video)
+        self._viewers.add(viewer)
+        self._report("consumers", len(self._viewers))
+        return viewer
+
+    @property
+    def _preloading(self) -> bool:
+        return any(player.preloading for player in self._playbacks.values())
+
+    @property
+    def _in_use(self) -> bool:
+        """A playback consumer can outlive its current reader connection."""
+        return any(p.active is not None and p.active() for p in self._playbacks.values())
+
+    async def _session_opening(self, *, video: bool) -> _Opening | None:
         async with self._session_lock:
+            if self._opening is not None and self._opening.task.cancelling():
+                await asyncio.wait((self._opening.task,))
             if self._closed:
                 raise TendStreamError("Camera stream is closed")
-            if self._idle_timer is not None:
-                self._idle_timer.cancel()
-                self._idle_timer = None
-            if self._session is None or self._session.ended:
-                await self._close_session()
-                if bool(self._closed):
-                    raise TendStreamError("Camera stream is closed")
-                self._last_media_path = "unknown"
-                self._first_frame_started = time.monotonic()
-                self._report("start")
-                try:
-                    target = await self._prepare_target()
-                    if bool(self._closed):
-                        raise TendStreamError("Camera stream is closed")
-                    token = await self._token_supplier()
-                    if bool(self._closed):
-                        raise TendStreamError("Camera stream is closed")
-                    self._session = await TendSession.open(
-                        target,
-                        token,
-                        self._on_frame,
-                        config=self._config,
-                        lan_only=self._lan_only,
-                        fallback_target_supplier=self._fallback_target_supplier,
-                    )
-                    if bool(self._closed):
-                        await self._close_session()
-                        raise TendStreamError("Camera stream is closed")
-                except asyncio.CancelledError:
-                    self._report("end")
-                    raise
-                except Exception as error:
-                    self._report("error", _error_category(error))
-                    raise
-            self._report_media_path()
-            viewer = _Viewer()
-            self._viewers.add(viewer)
-            self._report("consumers", len(self._viewers))
-            return viewer
+            if self._opening is not None:
+                return self._opening
+            if self._session is not None:
+                if video:
+                    self._check_frames(self._session, joining=True)
+                if not self._session.ended:
+                    return None
+            self._cancel_idle_close()
+            await self._close_session()
+            if bool(self._closed):
+                raise TendStreamError("Camera stream is closed")
+            reconnecting = monotonic() < self._reconnect_until
+            task = asyncio.create_task(self._start_session(reconnecting=reconnecting))
+            self._opening = _Opening(
+                task, keep_alive=lambda: reconnecting or self._preloading or self._in_use
+            )
+            task.add_done_callback(self._opening_finished)
+            return self._opening
+
+    def _opening_finished(self, task: asyncio.Task[None]) -> None:
+        self._opening = None
+        if task.cancelled():
+            return
+        if (error := task.exception()) is not None:
+            _LOGGER.debug("Camera startup failed: %s", type(error).__name__)
+            return
+        self._reconnect_until = 0.0
+        self._schedule_idle_close()
+
+    async def _start_session(self, *, reconnecting: bool) -> None:
+        self._last_media_path = "unknown"
+        self._first_frame_started = time.monotonic()
+        self._report("start")
+        try:
+            async with asyncio.timeout(_OPEN_TIMEOUT):
+                await self._open_session()
+        except asyncio.CancelledError:
+            self._report("end")
+            raise
+        except (TendStreamError, OSError, ValueError) as error:
+            self._report("error", _error_category(error))
+            if self._preparation_error is None:
+                self._pause_preparation(error)
+            if reconnecting:
+                self._reconnect_until = self._preparation_retry_at + self._idle_timeout
+            if isinstance(error, ValueError):
+                raise TendStreamError("Invalid camera session data") from error
+            raise
+
+    async def _open_session(self) -> None:
+        if self._closed:
+            raise TendStreamError("Camera stream is closed")
+        target = await self._prepare_target()
+        if bool(self._closed):
+            raise TendStreamError("Camera stream is closed")
+        token = await self._token_supplier()
+        if bool(self._closed):
+            raise TendStreamError("Camera stream is closed")
+        self._session = await TendSession.open(
+            target,
+            token,
+            self._on_frame,
+            config=self._config,
+            lan_only=self._lan_only,
+            fallback_target_supplier=self._fallback_target_supplier,
+        )
+        loop = asyncio.get_running_loop()
+        self._frame_deadline = loop.time() + _FRAME_TIMEOUT
+        self._keyframe_deadline = self._frame_deadline
+        self._frame_timer = loop.call_at(self._frame_deadline, self._check_frames, self._session)
+
+    def _check_frames(self, session: TendSession, *, joining: bool = False) -> None:
+        if self._session is not session or self._closed or session.ended:
+            return
+        if self._frame_timer is not None:
+            self._frame_timer.cancel()
+        loop = asyncio.get_running_loop()
+        if not joining and self._viewers and not any(v.video for v in self._viewers):
+            self._frame_timer = loop.call_later(_FRAME_TIMEOUT, self._check_frames, session)
+            return
+        deadline = self._frame_deadline
+        if (joining or self._viewers) and not any(
+            v.ready and not v.closed.is_set() for v in self._viewers
+        ):
+            deadline = self._keyframe_deadline
+        if loop.time() < deadline:
+            self._frame_timer = loop.call_at(deadline, self._check_frames, session)
+            return
+        session.ended = True
+        self._end_video(stalled=True)
+        self._schedule_idle_close()
+
+    def _pause_preparation(self, error: TendStreamError | OSError | ValueError) -> str:
+        reason = _error_category(error)
+        retry_delay = _PREPARATION_RETRY_DELAY
+        if isinstance(error, TendSourceError) and error.retry_after is not None:
+            reason += f" (retry after {error.retry_after:.0f}s)"
+            retry_delay = max(retry_delay, error.retry_after)
+        return self._set_preparation_error(reason, retry_delay)
+
+    def _set_preparation_error(self, reason: str, retry_delay: float) -> str:
+        self._preparation_error = f"Camera could not prepare for live video: {reason}"
+        self._preparation_retry_at = monotonic() + retry_delay
+        return self._preparation_error
+
+    def _can_play(self) -> bool:
+        return self._preparation_error is None or monotonic() >= self._preparation_retry_at
 
     async def _prepare_target(self) -> TendCameraTarget:
-        if self._preparation_error is not None and monotonic() < self._preparation_retry_at:
+        if not self._can_play():
             raise TendStreamError(self._preparation_error)
+        self._preparation_error = None
+        self._preparation_retry_at = 0.0
         if self._target_task is None:
             self._target_task = asyncio.ensure_future(self._target_supplier())
         try:
-            target = await self._target_task
-        except (ClientError, OSError, TendSourceError) as error:
-            reason = _error_category(error)
-            retry_delay = _PREPARATION_RETRY_DELAY
-            if isinstance(error, TendSourceError) and error.retry_after is not None:
-                reason += f" (retry after {error.retry_after:.0f}s)"
-                retry_delay = max(retry_delay, error.retry_after)
-            self._preparation_error = f"Camera could not prepare for live video: {reason}"
-            self._preparation_retry_at = monotonic() + retry_delay
-            raise TendStreamError(self._preparation_error) from None
-        else:
-            self._preparation_error = None
-            self._preparation_retry_at = 0.0
-            return target
+            return await self._target_task
+        except (TendSourceError, OSError) as error:
+            raise TendStreamError(self._pause_preparation(error)) from None
         finally:
             self._target_task = None
 
-    def _prepare_after_disconnect(self) -> None:
-        if (
-            self._prepare_on_disconnect
-            and self._viewers
-            and self._session is not None
-            and self._session.ended
-            and self._target_task is None
-        ):
+    def _end_video(self, *, stalled: bool = False) -> None:
+        if not self._closed and self._session is not None:
+            self._report("error", "VideoEnded")
+            if self._session.ended and self._frame_timer is not None:
+                self._frame_timer.cancel()
+                self._frame_timer = None
+                self._schedule_reconnect(stalled=stalled)
+        for viewer in self._viewers:
+            viewer.end()
+
+    def _schedule_reconnect(self, *, stalled: bool) -> None:
+        if self._fast_retry_used:
+            self._set_preparation_error("VideoEnded", _PREPARATION_RETRY_DELAY)
+            if self._viewers or stalled:
+                self._reconnect_until = self._preparation_retry_at + self._idle_timeout
+            return
+        if not stalled and not self._viewers:
+            self._fast_retry_used = self._first_frame_started is not None
+            return
+        self._fast_retry_used = True
+        self._reconnect_until = monotonic() + self._idle_timeout
+        if self._viewers and self._prepare_on_disconnect and self._target_task is None:
             self._target_task = asyncio.ensure_future(self._target_supplier())
 
     async def _cancel_preparation(self) -> None:
@@ -250,15 +345,24 @@ class TendLiveStream:
                 self._last_media_path = path
                 self._report("transport", path)
 
+    def _stamp_picture(self, units: tuple[tuple[int, bytes], ...]) -> VideoFrame:
+        if self._picture_timestamp is None:
+            ticks = time.monotonic_ns() * VIDEO_CLOCK_RATE // 1_000_000_000
+            self._picture_timestamp = ticks & 0xFFFFFFFF
+        video = VideoFrame(self._picture_timestamp, units)
+        if video.ends_picture:
+            self._picture_timestamp = None
+            if self._frame_timer is not None and self._first_frame_started is None:
+                self._frame_deadline = asyncio.get_running_loop().time() + _FRAME_TIMEOUT
+        return video
+
     def _on_frame(self, frame: bytes) -> None:
         if not frame:
-            if not self._closed and self._session is not None:
-                self._report("error", "VideoEnded")
-                self._prepare_after_disconnect()
-            for viewer in self._viewers:
-                viewer.end()
+            self._end_video()
             return
-        units = _nals(frame)
+        if self._session is not None and self._session.ended:
+            return
+        units = nals(frame)
         types = {kind for kind, _ in units}
         if not types:
             return
@@ -268,12 +372,17 @@ class TendLiveStream:
                 self._sps = nal
             elif kind == 8:
                 self._pps = nal
-        if 5 in types and self._sps and self._pps and self._first_frame_started is not None:
+        keyframe = 5 in types and self._sps is not None and self._pps is not None
+        if keyframe and self._first_frame_started is not None:
             self._report("first_frame", round(time.monotonic() - self._first_frame_started, 3))
             self._first_frame_started = None
+            self._fast_retry_used = False
+        video = self._stamp_picture(units)
+        if keyframe:
+            self._keyframe_deadline = self._frame_deadline
         self._capture_snapshot(frame, types)
         for viewer in self._viewers:
-            viewer.feed(frame, types, sps=self._sps, pps=self._pps)
+            viewer.feed(video, types, sps=self._sps, pps=self._pps)
 
     def _capture_snapshot(self, frame: bytes, types: set[int]) -> None:
         if self._on_snapshot is None or 5 not in types or not self._sps or not self._pps:
@@ -288,56 +397,105 @@ class TendLiveStream:
             except Exception as error:
                 _LOGGER.debug("Camera preview callback failed: %s", type(error).__name__)
 
-    async def _handle_client(self, request: web.Request) -> web.StreamResponse:
-        viewer: _Viewer | None = None
+    async def _handle_http(self, request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(
             headers={"Content-Type": "video/h264", "Cache-Control": "no-store"}
         )
+
+        async def send(frame: VideoFrame) -> None:
+            await response.write(b"".join(unit for _, unit in frame.units))
+
         try:
             viewer = await self._subscribe()
+        except (OSError, TendStreamError) as error:
+            _LOGGER.warning("TC camera live video unavailable: %s", _error_category(error))
+            raise web.HTTPServiceUnavailable() from error
+        try:
             await response.prepare(request)
-            while True:
-                try:
-                    async with asyncio.timeout(_FRAME_TIMEOUT):
-                        frame = await viewer.frames.get()
-                except TimeoutError as error:
-                    if self._session is not None:
-                        self._session.ended = True
-                    self._on_frame(b"")
-                    raise TendStreamError("Camera stopped sending video") from error
-                if not frame:
-                    break
-                async with asyncio.timeout(_FRAME_TIMEOUT):
-                    await response.write(frame)
-        except (ConnectionError, TimeoutError) as error:
-            _LOGGER.debug("Tend stream consumer disconnected: %s", type(error).__name__)
-            if not response.prepared:
-                raise web.HTTPServiceUnavailable() from error
-        except (ClientError, OSError, TendStreamError, ValueError) as error:
+            await viewer.write_to(send, stall_limit=_FRAME_TIMEOUT)
+        except (ConnectionError, TimeoutError):
+            _LOGGER.debug("Local HTTP video reader disconnected")
+        finally:
+            self._unsubscribe(viewer)
+        return response
+
+    async def _handle_rtsp(self, client: RtspClient) -> None:
+        viewer: Viewer | None = None
+        try:
+            viewer = await self._subscribe(video=client.wants_video)
+            assert self._session is not None
+            client.start(self._session.audio)
+            if not viewer.video:
+                await viewer.closed.wait()
+                return
+            await viewer.write_to(client.send_video, stall_limit=_FRAME_TIMEOUT)
+        except (OSError, TendStreamError, ValueError) as error:
+            if viewer is not None and isinstance(error, OSError):
+                return
             _LOGGER.warning(
                 "TC camera live video unavailable: %s",
                 str(error) if isinstance(error, TendStreamError) else type(error).__name__,
             )
-            if not response.prepared:
-                raise web.HTTPServiceUnavailable() from error
+            if viewer is None:
+                client.unavailable()
         finally:
             if viewer is not None:
                 self._unsubscribe(viewer)
-        return response
 
-    async def prepare_for_playback(self) -> None:
-        """Prepare the camera before starting a media reader with a short timeout."""
-        viewer = await self._subscribe()
-        self._unsubscribe(viewer)
+    async def prepare_for_playback(
+        self,
+        *,
+        audio: bool = False,
+        preload_enabled: Callable[[], bool] | None = None,
+        playback_active: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Start preloading in the background or await an on-demand session."""
+        player = self._playbacks.setdefault(audio, _Playback())
+        player.preload_enabled = preload_enabled
+        player.active = playback_active
+        try:
+            if player.preloading and not self._can_play():
+                return not self._closed
+            opening = await self._session_opening(video=True)
+            if opening is None:
+                self._schedule_idle_close()
+            elif not player.preloading:
+                await opening.join()
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if not self._closed or caller is None or caller.cancelling():
+                raise
+            return False
+        except (TendStreamError, OSError):
+            if self._closed or self._playbacks.get(audio) is not player:
+                return False
+            raise
+        return not self._closed and self._playbacks.get(audio) is player
 
-    def _unsubscribe(self, viewer: _Viewer) -> None:
+    def _unsubscribe(self, viewer: Viewer) -> None:
         self._viewers.discard(viewer)
         self._report("consumers", len(self._viewers))
-        if not self._viewers and not self._closed:
-            delay = _IDLE_SECONDS if self._idle_seconds is None else self._idle_seconds
-            if self._session is not None and self._session.ended and self._target_task is None:
-                delay = 0
-            self._idle_timer = asyncio.get_running_loop().call_later(delay, self._start_idle_close)
+        if viewer.ready and self._session is not None and self._viewers:
+            self._check_frames(self._session)
+        self._schedule_idle_close()
+
+    @property
+    def _idle_timeout(self) -> float:
+        return _IDLE_SECONDS if self._idle_seconds is None else self._idle_seconds
+
+    def _schedule_idle_close(self) -> None:
+        if self._viewers or self._closed:
+            return
+        delay = self._idle_timeout
+        if self._session is not None and self._session.ended and self._target_task is None:
+            delay = 0
+        self._cancel_idle_close()
+        self._idle_timer = asyncio.get_running_loop().call_later(delay, self._start_idle_close)
+
+    def _cancel_idle_close(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
 
     def _start_idle_close(self) -> None:
         self._idle_timer = None
@@ -345,16 +503,26 @@ class TendLiveStream:
 
     async def _close_if_idle(self) -> None:
         async with self._session_lock:
-            if not self._viewers:
-                await self._cancel_preparation()
+            if self._viewers or self._opening is not None:
+                return
+            if self._session is not None and self._session.ended:
                 await self._close_session()
+            if self._in_use and (self._session is not None or self._target_task is not None):
+                self._schedule_idle_close()
+                return
+            await self._cancel_preparation()
+            await self._close_session()
 
     async def _close_session(self) -> None:
+        if self._frame_timer is not None:
+            self._frame_timer.cancel()
+            self._frame_timer = None
         if self._session is not None:
             await self._session.close()
             self._session = None
             self._report("end")
         self._sps = self._pps = None
+        self._picture_timestamp = None
 
     async def close(self) -> None:
         """Close the stream before propagating cancellation."""
@@ -370,15 +538,18 @@ class TendLiveStream:
             raise
 
     async def _shutdown(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
+        self._cancel_idle_close()
         self._on_frame(b"")
         try:
             async with self._server_lock:
-                if self._runner is not None:
-                    await self._runner.cleanup()
-                    self._runner = None
+                self._playbacks.clear()
+                try:
+                    await self._rtsp.close()
+                finally:
+                    await self._http.close()
         finally:
+            if self._opening is not None:
+                await self._opening.cancel()
             await self._cancel_preparation()
             if self._idle_task is not None:
                 await self._idle_task
