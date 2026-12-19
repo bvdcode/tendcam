@@ -104,6 +104,7 @@ class TendAudio:
         self._listeners: set[AudioSink] = set()
         self._playout = AudioPlayout(self._broadcast)
         self._task: asyncio.Task[None] | None = None
+        self._retry_at: float | None = None
         self._transport: MediaTransport | None = None
         self._speaker: AudioSink | None = None
         self._talkback: Talkback | None = None
@@ -114,10 +115,10 @@ class TendAudio:
 
     def subscribe(self, sink: AudioSink) -> None:
         """Start audio without blocking playback or delaying the first video frame."""
-        if self._closed:
+        if self._closed or sink in self._listeners:
             return
         self._listeners.add(sink)
-        if self._task is None:
+        if self._task is None or (self._task.done() and self._retry_at is not None):
             self._start()
 
     def _start(self) -> None:
@@ -184,17 +185,18 @@ class TendAudio:
         self._speaker = None
 
     async def _run(self) -> None:
-        for attempt in range(2):
+        for _ in range(2):
+            if self._retry_at is not None:
+                await asyncio.sleep(max(0.0, self._retry_at - time.monotonic()))
+                self._retry_at = None
             try:
                 await self._run_session()
                 return
             except (OSError, ValueError, TendStreamError) as error:
                 _LOGGER.debug("TC camera audio unavailable: %s", type(error).__name__)
-                if attempt or not isinstance(
-                    error, (OSError, TendUdpTimeout, TendSignalingTimeout)
-                ):
+                if not isinstance(error, (OSError, TendUdpTimeout, TendSignalingTimeout)):
                     return
-            await asyncio.sleep(_RETRY_DELAY)
+                self._retry_at = time.monotonic() + _RETRY_DELAY
 
     async def _wait_for_audio_timeout(self) -> None:
         started = time.monotonic()

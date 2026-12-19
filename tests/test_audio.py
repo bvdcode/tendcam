@@ -2,6 +2,7 @@
 
 import asyncio
 import struct
+import time
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,7 +25,7 @@ from tendcam.protocol import (
     encode_cxs_packet,
     register_packet,
 )
-from tendcam.signaling import CxsConnection, request_audio
+from tendcam.signaling import CxsConnection, TendSignalingTimeout, request_audio
 from tendcam.stream import TendLiveStream
 from tests.rtsp import RtspViewers
 from tests.tend import TEND_CONFIG, audio_packet, candidates
@@ -330,16 +331,70 @@ async def test_missing_audio_offer_retries_once_with_a_fresh_session() -> None:
             await audio.close()
 
 
+async def test_new_listener_recovers_audio_after_both_signaling_timeouts() -> None:
+    started = asyncio.Event()
+    connection = MagicMock()
+    connection.request = AsyncMock(
+        side_effect=[
+            TendSignalingTimeout("No reply"),
+            TendSignalingTimeout("No reply"),
+            ("id", CxsPacket(411, source=b"rtp://relay:1234")),
+        ]
+    )
+    connection.command = AsyncMock(side_effect=lambda *_: started.set())
+    audio = TendAudio(connection, CAMERA, lan_only=False)
+    first, second = MagicMock(), MagicMock()
+    with (
+        patch("tendcam.audio.MediaTransport", autospec=True),
+        patch("tendcam.audio._RETRY_DELAY", 0),
+    ):
+        try:
+            audio.subscribe(first)
+            attempt = audio._task
+            assert attempt is not None
+            await asyncio.wait_for(attempt, 1)
+            audio.subscribe(first)
+            assert audio._task is attempt
+            assert connection.request.await_count == 2
+            audio.subscribe(second)
+            audio.subscribe(MagicMock())
+            await asyncio.wait_for(started.wait(), 1)
+            assert connection.request.await_count == 3
+            audio._receive(RtpRecord(1, 160, 17, SAMPLES))
+            first.assert_called_once_with(AudioFrame(SAMPLES))
+            second.assert_called_once_with(AudioFrame(SAMPLES))
+        finally:
+            await audio.close()
+
+
 async def test_repeated_network_failure_stops_after_one_audio_retry() -> None:
     connection = MagicMock(request=AsyncMock(side_effect=OSError))
     audio = TendAudio(connection, CAMERA, lan_only=False)
-    with patch("tendcam.audio._RETRY_DELAY", 0):
-        audio.subscribe(MagicMock())
-        assert audio._task is not None
-        await asyncio.wait_for(audio._task, 1)
-        audio.subscribe(MagicMock())
-        await asyncio.sleep(0)
-        await audio.close()
+    waiting = asyncio.Event()
+    delays: list[float] = []
+
+    async def wait_for_retry(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) > 1:
+            waiting.set()
+            await asyncio.Event().wait()
+
+    with (
+        patch("tendcam.audio.time", wraps=time) as clock,
+        patch("tendcam.audio.asyncio.sleep", wait_for_retry),
+    ):
+        try:
+            clock.monotonic.return_value = 100.0
+            audio.subscribe(MagicMock())
+            assert audio._task is not None
+            await asyncio.wait_for(audio._task, 1)
+            assert connection.request.await_count == 2
+            clock.monotonic.return_value += 3.0
+            audio.subscribe(MagicMock())
+            await asyncio.wait_for(waiting.wait(), 1)
+            assert delays == [5.0, 2.0]
+        finally:
+            await audio.close()
     assert connection.request.await_count == 2
 
 
