@@ -44,10 +44,10 @@ class CxsPacket:
 def encode_cxs_packet(packet: CxsPacket) -> bytes:
     """Encode a CXS command or login packet."""
     if len(packet.options) % 16 or len(packet.destination) != 2:
-        raise ValueError("Invalid CXS packet options")
+        raise TendStreamError("Invalid CXS packet options")
     header_length = _CXS_HEADER + len(packet.options) + len(packet.source)
     if header_length > 65535 or len(packet.body) > _MAX_CXS_PACKET:
-        raise ValueError("CXS packet is too large")
+        raise TendStreamError("CXS packet is too large")
     header = bytearray(_CXS_HEADER)
     header[0:2] = b"A\x03"
     struct.pack_into(
@@ -194,8 +194,8 @@ def parse_cameras(properties: dict[str, str]) -> list[TendCamera]:
 
 
 @dataclass(slots=True)
-class VideoOffer:
-    """The relay allocation and encryption context for one requested video session."""
+class MediaOffer:
+    """The relay allocation and encryption context for one requested media session."""
 
     relay_host: str
     relay_port: int
@@ -212,16 +212,18 @@ def _sdnk(kind: int, payload: bytes) -> bytes:
     return bytes(header) + payload
 
 
-def _media_id(device_id: str) -> bytes:
-    return ("V_" + device_id).encode("ascii")[:32].ljust(32, b"\x00")
+def _media_id(device_id: str, kind: bytes) -> bytes:
+    return (kind + b"_" + device_id.encode("ascii"))[:32].ljust(32, b"\x00")
 
 
-def register_packet(device_id: str, local_ip: str, port: int, control: bool) -> bytes:
+def register_packet(
+    device_id: str, local_ip: str, port: int, control: bool, kind: bytes = b"V"
+) -> bytes:
     """Register an RTP or RTCP UDP port with the Tend relay."""
-    media_id = _media_id(device_id)
+    media_id = _media_id(device_id, kind)
     payload = (
         bytes((1, 0, 0, int(control)))
-        + b"V"
+        + kind
         + ipaddress.IPv4Address(local_ip).packed
         + bytes(16)
         + struct.pack(">H", port)
@@ -246,26 +248,46 @@ def parse_peer_packet(data: bytes) -> list[tuple[str, int]]:
 
 def _decrypt(aes_key: str, blob: bytes) -> bytes:
     if len(aes_key) != 16 or len(blob) < 32:
-        raise ValueError("Invalid Tend video encryption parameters")
+        raise ValueError("Invalid Tend media encryption parameters")
     decryptor = Cipher(algorithms.AES(aes_key.encode("ascii")), modes.CBC(blob[:16])).decryptor()
     padded = decryptor.update(blob[16:]) + decryptor.finalize()
     unpadder = PKCS7(128).unpadder()
     return unpadder.update(padded) + unpadder.finalize()
 
 
+def media_payload_size(data: bytes | bytearray, offset: int = 0) -> int | None:
+    """Read the total Tend payload size once its type and length are available."""
+    if len(data) < offset + 6:
+        return None
+    return 6 + int.from_bytes(data[offset + 2 : offset + 6], "little")
+
+
+def _media_records(payload: bytes, aes_key: str, magic: bytes) -> bytes:
+    if len(payload) < 10 or payload[:2] != magic or media_payload_size(payload) != len(payload):
+        return b""
+    combined = payload[10:]
+    if payload[6] >> 5 == 1:
+        try:
+            return _decrypt(aes_key, combined)
+        except ValueError:
+            return b""
+    return combined
+
+
+def decode_audio_payload(payload: bytes, aes_key: str) -> list[bytes]:
+    """Read G.711 mu-law audio, excluding the Tend record header."""
+    combined = _media_records(payload, aes_key, b"wa")
+    if len(combined) <= 8 or payload[6] & 31 != 2:
+        return []
+    size = struct.unpack_from("<I", combined)[0]
+    if size <= 4 or len(combined) not in (size + 4, size + 8):
+        return []
+    return [combined[8:]]
+
+
 def decode_video_payload(payload: bytes, aes_key: str) -> list[bytes]:
     """Extract H.264 access units from a Tend RTP media payload."""
-    if len(payload) < 10 or payload[:2] != b"w1":
-        return []
-    length = struct.unpack_from("<I", payload, 2)[0]
-    if length + 6 != len(payload):
-        return []
-    combined = payload[10 : 10 + length - 4]
-    if (payload[6] & 0xE0) >> 5 == 1:
-        try:
-            combined = _decrypt(aes_key, combined)
-        except ValueError:
-            return []
+    combined = _media_records(payload, aes_key, b"w1")
     records = []
     offset = 0
     while offset + 4 <= len(combined):

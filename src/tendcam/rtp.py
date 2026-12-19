@@ -4,16 +4,23 @@ import struct
 from collections.abc import Callable
 from time import monotonic
 
-_RTP_SEQUENCE_MODULUS = 1 << 16
-_VIDEO_CLOCK_RATE = 90_000
+RTP_SEQUENCE_MODULUS = 1 << 16
+VIDEO_CLOCK_RATE = 90_000
 
 
 class RtpReceiver:
     """Track packet delivery and sender timing independently of network transport."""
 
-    def __init__(self, local_ssrc: int, clock: Callable[[], float] = monotonic) -> None:
+    def __init__(
+        self,
+        local_ssrc: int,
+        clock: Callable[[], float] = monotonic,
+        *,
+        clock_rate: int = VIDEO_CLOCK_RATE,
+    ) -> None:
         self._local_ssrc = local_ssrc
         self._clock = clock
+        self._clock_rate = clock_rate
         self._source_ssrc: int | None = None
         self._base_seq = 0
         self._max_seq = 0
@@ -39,12 +46,12 @@ class RtpReceiver:
             self._received_prior = 0
             self._last_transit = None
             self._jitter = 0
-        elif 0 < (seq - self._max_seq) % _RTP_SEQUENCE_MODULUS < _RTP_SEQUENCE_MODULUS // 2:
+        elif 0 < (seq - self._max_seq) % RTP_SEQUENCE_MODULUS < RTP_SEQUENCE_MODULUS // 2:
             if seq < self._max_seq:
-                self._cycles += _RTP_SEQUENCE_MODULUS
+                self._cycles += RTP_SEQUENCE_MODULUS
             self._max_seq = seq
         self._received += 1
-        transit = self._clock() * _VIDEO_CLOCK_RATE - timestamp
+        transit = self._clock() * self._clock_rate - timestamp
         if self._last_transit is not None:
             delta = abs(transit - self._last_transit)
             self._jitter += (delta - self._jitter) / 16

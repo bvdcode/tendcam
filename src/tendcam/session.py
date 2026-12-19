@@ -6,14 +6,16 @@ import asyncio
 import logging
 from collections.abc import Callable
 
-from .media import VideoTransport
+from .audio import TendAudio
+from .frames import RtpRecord
+from .media import MediaTransport
 from .protocol import (
     CameraTargetSupplier,
+    MediaOffer,
     TendCamera,
     TendCameraNotFoundError,
     TendCameraTarget,
     TendStreamError,
-    VideoOffer,
     parse_cameras,
 )
 from .signaling import CxsConnection, TendConfig, request_video
@@ -34,8 +36,9 @@ class TendSession:
         self._lan_only = lan_only
         self._connection = CxsConnection(config, self._on_lost)
         self._camera: TendCamera | None = None
-        self._offer: VideoOffer | None = None
-        self._transport: VideoTransport | None = None
+        self._offer: MediaOffer | None = None
+        self._transport: MediaTransport | None = None
+        self.audio: TendAudio | None = None
         self._close_lock = asyncio.Lock()
         self.ended = False
 
@@ -71,19 +74,24 @@ class TendSession:
             await session._start()
             if session.ended:
                 raise TendStreamError("Tend signaling closed during camera setup")
+            session.audio = TendAudio(session._connection, session._camera, lan_only=lan_only)
             ready = True
             return session
         finally:
             if not ready:
                 await session.close()
 
+    def _on_video(self, record: RtpRecord | None) -> None:
+        if record is not None:
+            self._on_frame(record.data)
+
     async def _start(self) -> None:
         camera = self._camera
         assert camera is not None
         for attempt in range(2):
             self._offer = await request_video(self._connection, camera)
-            self._transport = VideoTransport(
-                camera, self._offer, self._on_frame, lan_only=self._lan_only
+            self._transport = MediaTransport(
+                camera, self._offer, self._on_video, lan_only=self._lan_only
             )
             try:
                 await self._transport.punch(_PUNCH_TIMEOUT)
@@ -131,7 +139,12 @@ class TendSession:
         async with self._close_lock:
             self.ended = True
             try:
-                await self._stop_media()
+                try:
+                    if self.audio is not None:
+                        await self.audio.close()
+                        self.audio = None
+                finally:
+                    await self._stop_media()
             finally:
                 await self._connection.aclose()
                 self._camera = None

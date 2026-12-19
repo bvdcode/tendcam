@@ -1,22 +1,23 @@
-"""Protocol and camera selection checks for TC cameras."""
+"""Protocol and local stream checks for TC cameras."""
 
 from __future__ import annotations
 
 import struct
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
-from tendcam.media import VideoTransport, _Channel
+from tendcam.frames import RtpRecord
+from tendcam.media import MediaTransport, _Channel
 from tendcam.protocol import (
     CxsPacket,
+    MediaOffer,
     TendCamera,
     TendCameraNotFoundError,
     TendCameraTarget,
     TendStreamError,
-    VideoOffer,
     _sdnk,
     decode_video_payload,
     encode_cxs_packet,
@@ -26,6 +27,7 @@ from tendcam.protocol import (
     register_packet,
     store_properties,
 )
+from tendcam.signaling import request_audio
 
 # Shape of Tend's login reply: "<account alias>:<camera MAC>,<caps>", GSN = attached opener.
 DEVICE_INFO_LIST = (
@@ -89,10 +91,10 @@ def test_tend_video_payload_decrypts_h264_record() -> None:
     assert decode_video_payload(payload, key.decode()) == [frame]
     assert decode_video_payload(payload, "wrong") == []
 
-    frames: list[bytes] = []
-    transport = VideoTransport(
+    frames: list[RtpRecord | None] = []
+    transport = MediaTransport(
         TendCamera("12345", "12345:aa:bb", key.decode(), "192.168.1.20"),
-        VideoOffer("192.168.1.30", 30000, key.decode(), "LOG-test"),
+        MediaOffer("192.168.1.30", 30000, key.decode(), "LOG-test"),
         frames.append,
     )
     rtp = b"\x80\x60" + struct.pack(">HII", 7, 1000, 123) + payload
@@ -101,7 +103,7 @@ def test_tend_video_payload_decrypts_h264_record() -> None:
     transport.on_datagram(False, struct.pack("<II", 1, 0) + rtp[:12], peer)
     transport.on_datagram(False, struct.pack("<II", 1, 1) + rtp[12:], peer)
     transport.on_datagram(False, struct.pack("<II", 2, 0) + b"next", peer)
-    assert frames == [frame]
+    assert frames == [RtpRecord(7, 1000, 123, frame)]
     report = transport._receiver.report()
     assert report is not None
     assert report[:2] == b"\x81\xc9"
@@ -115,11 +117,40 @@ def test_tend_camera_selection_data_and_nals() -> None:
     assert cameras[0].local_ip == "192.168.1.20"
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"rtp://relay:0",
+        b"rtp://relay:65536",
+        b"rtp://relay:123abc",
+        b"rtp://relay:999.5",
+        b"rtp://relay:" + b"9" * 5000,
+        b"rtp://relay\x00:1234",
+        b"rtp://relay..example:1234",
+        b"rtp://" + b"a" * 64 + b".example:1234",
+    ],
+    ids=["zero", "overflow", "suffix", "fraction", "oversized", "nul", "empty-label", "long-label"],
+)
+async def test_invalid_relay_endpoint_is_a_stream_error(source: bytes) -> None:
+    camera = TendCamera("alias", "alias:mac", "0123456789abcdef", "192.168.1.20")
+    connection = MagicMock(request=AsyncMock(return_value=("id", CxsPacket(411, source=source))))
+    with pytest.raises(TendStreamError):
+        await request_audio(connection, camera, "alias:1")
+
+
+@pytest.mark.parametrize("port", [1, 65535])
+async def test_relay_port_limits_are_inclusive(port: int) -> None:
+    camera = TendCamera("alias", "alias:mac", "0123456789abcdef", "192.168.1.20")
+    packet = CxsPacket(411, source=f"rtp://relay:{port}".encode())
+    connection = MagicMock(request=AsyncMock(return_value=("id", packet)))
+    assert (await request_audio(connection, camera, "alias:1")).relay_port == port
+
+
 def test_video_transport_ignores_datagrams_from_unknown_hosts() -> None:
-    frames: list[bytes] = []
-    transport = VideoTransport(
+    frames: list[RtpRecord | None] = []
+    transport = MediaTransport(
         TendCamera("myqalias", "myqalias:mac", "0123456789abcdef", "192.168.1.20"),
-        VideoOffer("relay.example", 30000, "0123456789abcdef", "LOG-test"),
+        MediaOffer("relay.example", 30000, "0123456789abcdef", "LOG-test"),
         frames.append,
     )
     transport._relay_ip = "203.0.113.5"
