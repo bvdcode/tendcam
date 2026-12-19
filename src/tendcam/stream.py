@@ -58,16 +58,21 @@ class _Opening:
     task: asyncio.Task[None]
     keep_alive: Callable[[], bool]
     waiters: int = 0
+    rtsp_retry: asyncio.Event | None = None
 
-    async def join(self) -> None:
-        """Let a departing reader cancel only an otherwise unwanted startup."""
+    async def join(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
+        """Allow a direct RTSP reader to reconnect during a slow camera startup."""
         self.waiters += 1
         try:
             await asyncio.shield(self.task)
         finally:
             self.waiters -= 1
             if not self.waiters and not self.task.done() and not self.keep_alive():
-                await self.cancel()
+                if on_disconnect is None:
+                    await self.cancel()
+                else:
+                    self.rtsp_retry = asyncio.Event()
+                    on_disconnect()
 
     async def cancel(self) -> None:
         """Finish releasing the transport before starting another session."""
@@ -148,7 +153,9 @@ class TendLiveStream:
             server = self._rtsp if audio else self._http
             await server.close()
             opening = self._opening
-            if opening is not None and not opening.waiters and not opening.keep_alive():
+            if opening is None or opening.waiters or opening.keep_alive():
+                return
+            if audio or opening.rtsp_retry is None:
                 await opening.cancel()
 
     def _report(self, event: str, value: str | int | float | None = None) -> None:
@@ -158,10 +165,11 @@ class TendLiveStream:
             except Exception as error:
                 _LOGGER.debug("Camera diagnostic callback failed: %s", type(error).__name__)
 
-    async def _subscribe(self, *, video: bool = True) -> Viewer:
+    async def _subscribe(self, *, video: bool = True, rtsp: bool = False) -> Viewer:
         opening = await self._session_opening(video=video)
         if opening is not None:
-            await opening.join()
+            retry = rtsp and self._prepare_on_disconnect
+            await opening.join(on_disconnect=self._schedule_idle_close if retry else None)
         if self._closed or self._session is None or self._session.ended:
             raise TendStreamError("Camera stream is closed")
         self._cancel_idle_close()
@@ -187,6 +195,10 @@ class TendLiveStream:
             if self._closed:
                 raise TendStreamError("Camera stream is closed")
             if self._opening is not None:
+                if self._opening.rtsp_retry is not None:
+                    self._cancel_idle_close()
+                    self._opening.rtsp_retry.set()
+                    self._opening.rtsp_retry = None
                 return self._opening
             if self._session is not None:
                 if video:
@@ -206,6 +218,7 @@ class TendLiveStream:
             return self._opening
 
     def _opening_finished(self, task: asyncio.Task[None]) -> None:
+        self._cancel_idle_close()
         self._opening = None
         if task.cancelled():
             return
@@ -235,15 +248,18 @@ class TendLiveStream:
                 raise TendStreamError("Invalid camera session data") from error
             raise
 
-    async def _open_session(self) -> None:
+    async def _wait_for_reader(self) -> None:
+        while self._opening is not None and self._opening.rtsp_retry is not None:
+            await self._opening.rtsp_retry.wait()
         if self._closed:
             raise TendStreamError("Camera stream is closed")
+
+    async def _open_session(self) -> None:
+        await self._wait_for_reader()
         target = await self._prepare_target()
-        if bool(self._closed):
-            raise TendStreamError("Camera stream is closed")
+        await self._wait_for_reader()
         token = await self._token_supplier()
-        if bool(self._closed):
-            raise TendStreamError("Camera stream is closed")
+        await self._wait_for_reader()
         self._session = await TendSession.open(
             target,
             token,
@@ -422,7 +438,7 @@ class TendLiveStream:
     async def _handle_rtsp(self, client: RtspClient) -> None:
         viewer: Viewer | None = None
         try:
-            viewer = await self._subscribe(video=client.wants_video)
+            viewer = await self._subscribe(video=client.wants_video, rtsp=True)
             assert self._session is not None
             client.start(self._session.audio)
             if not viewer.video:
@@ -503,7 +519,11 @@ class TendLiveStream:
 
     async def _close_if_idle(self) -> None:
         async with self._session_lock:
-            if self._viewers or self._opening is not None:
+            if self._viewers:
+                return
+            if self._opening is not None:
+                if self._opening.rtsp_retry is not None:
+                    await self._opening.cancel()
                 return
             if self._session is not None and self._session.ended:
                 await self._close_session()

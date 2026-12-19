@@ -6,9 +6,95 @@ import pytest
 from tendcam import TendSourceError
 from tendcam.protocol import TendCameraTarget, TendStreamError
 from tendcam.stream import TendLiveStream
+from tests.rtsp import RtspViewers
 from tests.tend import TEND_CONFIG
 
 TARGET = TendCameraTarget(destination="account:camera")
+
+
+@pytest.mark.parametrize("resume_before_retry", [False, True])
+async def test_direct_rtsp_reuses_the_first_keypad_wake(
+    live: TendLiveStream, open_session: AsyncMock, resume_before_retry: bool
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare() -> TendCameraTarget:
+        started.set()
+        await release.wait()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    live._target_supplier = wake = AsyncMock(side_effect=prepare)
+    live._token_supplier = token = AsyncMock(return_value="token")
+    url = await live.source_url(audio=True)
+    async with RtspViewers() as clients, asyncio.timeout(2):
+        first = await clients.play(url, start=False)
+        wake.assert_not_awaited()
+        first.send("PLAY", url)
+        await started.wait()
+        first.close()
+        await asyncio.gather(*live._rtsp._clients)
+        await live.close_source(audio=False)
+        assert live._opening is not None
+        waiting = live._opening.rtsp_retry
+        assert waiting is not None
+        if resume_before_retry:
+            assert live._target_task is not None
+            release.set()
+            await asyncio.wait((live._target_task,))
+        token.assert_not_awaited()
+        open_session.assert_not_awaited()
+        retry = await clients.play(url, start=False)
+        retry.send("PLAY", url)
+        await waiting.wait()
+        assert live._idle_timer is None
+        release.set()
+        await retry.read_response()
+        assert retry.status == 200
+        wake.assert_awaited_once()
+        token.assert_awaited_once()
+        open_session.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cleanup", ["idle", "remove", "shutdown"])
+async def test_abandoned_rtsp_keypad_wake_is_bounded(
+    live: TendLiveStream, open_session: AsyncMock, cleanup: str
+) -> None:
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def prepare() -> TendCameraTarget:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    live._idle_seconds = 0.05 if cleanup == "idle" else 20
+    live._target_supplier = prepare
+    live._token_supplier = token = AsyncMock()
+    url = await live.source_url(audio=True)
+    async with RtspViewers() as clients, asyncio.timeout(2):
+        first = await clients.play(url, start=False)
+        first.send("PLAY", url)
+        await started.wait()
+        first.close()
+        await asyncio.gather(*live._rtsp._clients)
+        assert not cancelled.is_set()
+        opening = live._opening
+        assert opening is not None
+        if cleanup == "remove":
+            await live.close_source(audio=True)
+        elif cleanup == "shutdown":
+            await live.close()
+        await asyncio.wait((opening.task,))
+        assert cancelled.is_set()
+        assert live._opening is None
+        assert live._target_task is None
+        assert live._idle_timer is None
+        token.assert_not_awaited()
+        open_session.assert_not_awaited()
 
 
 async def test_reconnect_reuses_preparation_started_at_session_loss(
