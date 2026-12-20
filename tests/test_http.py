@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlsplit
 
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientSession, web
 
 from tendcam.audio import TendAudio
 from tendcam.protocol import TendCameraTarget, TendStreamError
@@ -259,3 +259,59 @@ async def test_removing_one_source_during_startup_does_not_restart_its_player(
     assert video.result() is True
     assert sound.result() is False
     open_session.assert_awaited_once()
+
+
+async def test_cancelled_source_removal_retires_http_without_interrupting_rtsp(
+    live: TendLiveStream, open_session: AsyncMock
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    url = await live.source_url()
+    runner = live._http._runner
+    assert runner is not None
+    cleanup = type(runner).cleanup
+
+    async def pause_cleanup(server: web.AppRunner) -> None:
+        started.set()
+        await release.wait()
+        await cleanup(server)
+
+    async with (
+        asyncio.timeout(3),
+        ClientSession() as http,
+        http.get(url),
+        RtspViewers() as clients,
+    ):
+        listener = await clients.play(await live.source_url(audio=True))
+        try:
+            with patch.object(web.AppRunner, "cleanup", pause_cleanup):
+                close = asyncio.create_task(live.close_source(audio=False))
+                await started.wait()
+                close.cancel()
+                await asyncio.sleep(0)
+                close.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await close
+            assert runner.server is None
+            assert [viewer.rtsp for viewer in live._viewers] == [True]
+            live._on_frame(SPS + PPS + IDR)
+            assert await listener.video(3) == [SPS[4:], PPS[4:], IDR[4:]]
+            assert await live.source_url() != url
+            open_session.assert_awaited_once()
+        finally:
+            if runner.server is not None:
+                await cleanup(runner)
+
+
+@pytest.mark.parametrize("audio", [False, True])
+async def test_reopen_queued_after_source_removal_uses_a_live_listener(
+    live: TendLiveStream, audio: bool
+) -> None:
+    await live.source_url(audio=audio)
+    _, url = await asyncio.gather(live.close_source(audio=audio), live.source_url(audio=audio))
+    async with asyncio.timeout(2), ClientSession() as http, RtspViewers() as clients:
+        if audio:
+            assert (await clients.play(url)).status == 200
+        else:
+            async with http.get(url) as response:
+                assert response.status == 200

@@ -39,6 +39,18 @@ def _error_category(error: Exception) -> str:
     return str(error) if isinstance(error, TendSourceError) else type(error).__name__
 
 
+async def _finish_cleanup(task: asyncio.Task[None]) -> None:
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as error:
+            cancellation = error
+    task.result()
+    if cancellation is not None:
+        raise cancellation
+
+
 @dataclass(slots=True)
 class _Playback:
     """Follow a single player's current preload preference and activity."""
@@ -149,6 +161,12 @@ class TendLiveStream:
 
     async def close_source(self, *, audio: bool) -> None:
         """Retire one local source while the other remains available."""
+        cleanup = asyncio.Task(
+            self._close_source(audio=audio), loop=asyncio.get_running_loop(), eager_start=True
+        )
+        await _finish_cleanup(cleanup)
+
+    async def _close_source(self, *, audio: bool) -> None:
         async with self._server_lock:
             self._playbacks.pop(audio, None)
             server = self._rtsp if audio else self._http
@@ -568,11 +586,7 @@ class TendLiveStream:
             if self._target_task is not None:
                 self._target_task.cancel()
             self._shutdown_task = asyncio.create_task(self._shutdown())
-        try:
-            await asyncio.shield(self._shutdown_task)
-        except asyncio.CancelledError:
-            await self._shutdown_task
-            raise
+        await _finish_cleanup(self._shutdown_task)
 
     async def _shutdown(self) -> None:
         self._cancel_idle_close()
