@@ -378,3 +378,110 @@ async def test_preparation_failure_retains_cooldown_for_the_retry(
         open_session.assert_awaited_once()
     finally:
         await stream.close()
+
+
+@pytest.mark.parametrize("rtsp_starts", [False, True])
+@pytest.mark.parametrize("rtsp_leaves", [False, True])
+async def test_mixed_readers_share_keypad_wake_across_retry(
+    live: TendLiveStream, open_session: AsyncMock, rtsp_starts: bool, rtsp_leaves: bool
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare() -> TendCameraTarget:
+        started.set()
+        await release.wait()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    live._target_supplier = wake = AsyncMock(side_effect=prepare)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        first = group.create_task(live._subscribe(rtsp=rtsp_starts))
+        await started.wait()
+        second = group.create_task(live._subscribe(rtsp=not rtsp_starts))
+        await asyncio.sleep(0)
+        assert live._opening is not None and live._opening.waiters == 2
+        readers = {rtsp_starts: first, not rtsp_starts: second}
+        for audio in (rtsp_leaves, not rtsp_leaves):
+            readers[audio].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await readers[audio]
+        release.set()
+        viewer = await live._subscribe(rtsp=True)
+        live._unsubscribe(viewer)
+    wake.assert_awaited_once()
+    open_session.assert_awaited_once()
+
+
+@pytest.mark.parametrize("remove", [False, True])
+async def test_http_reader_does_not_extend_or_restore_keypad_retry(
+    live: TendLiveStream, open_session: AsyncMock, remove: bool
+) -> None:
+    started = asyncio.Event()
+
+    async def prepare() -> TendCameraTarget:
+        started.set()
+        await asyncio.Event().wait()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    live._target_supplier = prepare
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        sound = group.create_task(live._subscribe(rtsp=True))
+        await started.wait()
+        sound.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sound
+        initial_timer = live._idle_timer
+        assert initial_timer is not None
+        deadline = initial_timer.when()
+        for _ in range(2):
+            video = group.create_task(live._subscribe())
+            await asyncio.sleep(0)
+            active_timer = live._idle_timer
+            assert active_timer is None
+            video.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await video
+            timer = live._idle_timer
+            assert timer is not None and timer.when() == deadline
+        video = group.create_task(live._subscribe())
+        await asyncio.sleep(0)
+        opening = live._opening
+        assert opening is not None and opening.waiters == 1
+        if remove:
+            await live.close_source(audio=True)
+        else:
+            opening.rtsp_retry_until = asyncio.get_running_loop().time()
+        assert not opening.task.done()
+        video.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await video
+        assert live._opening is None and live._target_task is None
+        open_session.assert_not_awaited()
+
+
+async def test_late_camera_connection_preserves_remaining_keypad_idle_time(
+    live: TendLiveStream, open_session: AsyncMock
+) -> None:
+    connecting, connected = asyncio.Event(), asyncio.Event()
+
+    async def connect(*args: object, **kwargs: object) -> MagicMock:
+        connecting.set()
+        await connected.wait()
+        return MagicMock(ended=False, close=AsyncMock())
+
+    live._prepare_on_disconnect = True
+    open_session.side_effect = connect
+    async with asyncio.timeout(2):
+        reader = asyncio.create_task(live._subscribe(rtsp=True))
+        await connecting.wait()
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        opening, timer = live._opening, live._idle_timer
+        assert opening is not None and timer is not None
+        connected.set()
+        await opening.task
+        assert live._session is not None
+        assert live._idle_timer is not None
+        assert live._idle_timer.when() == timer.when()
