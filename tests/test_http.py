@@ -8,7 +8,9 @@ from urllib.parse import urlsplit
 import pytest
 from aiohttp import ClientSession
 
+from tendcam.audio import TendAudio
 from tendcam.protocol import TendCameraTarget, TendStreamError
+from tendcam.rtsp import RtspClient
 from tendcam.stream import TendLiveStream
 from tests.rtsp import RtspViewers
 from tests.tend import IDR, PFRAME, PPS, SPS
@@ -148,6 +150,48 @@ async def test_http_and_rtsp_share_video_but_only_rtsp_subscribes_to_audio(
         assert await asyncio.wait_for(response.content.readexactly(len(PFRAME)), 1) == PFRAME
         session.close.assert_not_awaited()
         assert await live.source_url() == video_url
+
+
+async def test_close_source_during_rtsp_teardown_releases_audio_and_keeps_http(
+    live: TendLiveStream, open_session: AsyncMock
+) -> None:
+    draining = asyncio.Event()
+    session = open_session.return_value
+    session.audio = audio = TendAudio(MagicMock(), MagicMock(), lan_only=False)
+
+    async def play(client: RtspClient) -> None:
+        try:
+            await live._handle_rtsp(client)
+        finally:
+            draining.set()
+            await asyncio.Event().wait()
+
+    live._rtsp._play = play
+    async with (
+        asyncio.timeout(2),
+        ClientSession() as http,
+        http.get(await live.source_url()) as response,
+        RtspViewers() as viewers,
+    ):
+        url = await live.source_url(audio=True)
+        with patch.object(audio, "_run_session", asyncio.Event().wait):
+            try:
+                listener = await viewers.play(url, tracks=("audio", "speaker"))
+                task = audio._task
+                assert task is not None and len(audio._listeners) == 1
+                await listener.request("TEARDOWN", url)
+                await draining.wait()
+                await live.close_source(audio=True)
+                assert not live._rtsp._clients
+                assert not audio._listeners
+                await asyncio.wait((task,))
+                assert task.cancelled()
+                session.close.assert_not_awaited()
+                frame = SPS + PPS + IDR
+                live._on_frame(frame)
+                assert await response.content.readexactly(len(frame)) == frame
+            finally:
+                await audio.close()
 
 
 async def test_http_disconnect_keeps_rtsp_and_its_playback_preferences(

@@ -179,9 +179,11 @@ class RtspClient:
         finally:
             for task in (playback, control):
                 task.cancel()
-            await asyncio.gather(playback, control, return_exceptions=True)
-            if self._source is not None:
-                self._source.unsubscribe(self._send_audio)
+            try:
+                await asyncio.gather(playback, control, return_exceptions=True)
+            finally:
+                if self._source is not None:
+                    self._source.unsubscribe(self._send_audio)
 
     async def _control(self) -> None:
         while await self._message():
