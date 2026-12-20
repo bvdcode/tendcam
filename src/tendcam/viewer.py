@@ -9,8 +9,9 @@ from .packets import VideoFrame
 class Viewer:
     """Buffer live frames independently for one HTTP or RTSP reader."""
 
-    def __init__(self, *, video: bool = True) -> None:
+    def __init__(self, *, video: bool = True, rtsp: bool = False) -> None:
         self.video = video
+        self.rtsp = rtsp
         self.frames: asyncio.Queue[VideoFrame | None] = asyncio.Queue(maxsize=60)
         self.ready = False
         self.closed = asyncio.Event()

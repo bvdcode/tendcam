@@ -160,6 +160,87 @@ async def test_session_loss_without_keypad_demand_stays_passive(
         await stream.close()
 
 
+@pytest.mark.parametrize("rtsp", [False, True])
+@pytest.mark.parametrize("retry_started", [False, True])
+async def test_only_removing_the_reconnecting_source_cancels_keypad_wake(
+    live: TendLiveStream, open_session: AsyncMock, rtsp: bool, retry_started: bool
+) -> None:
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def wake() -> TendCameraTarget:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    original = await live._subscribe(rtsp=rtsp)
+    live._target_supplier = wake
+    live._token_supplier = token = AsyncMock()
+    open_session.return_value.ended = True
+    live._on_frame(b"")
+    live._unsubscribe(original)
+    async with asyncio.timeout(2):
+        await started.wait()
+        if retry_started:
+            reader = asyncio.create_task(live._subscribe(rtsp=rtsp))
+            await asyncio.sleep(0)
+            assert live._opening is not None
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+        await live.close_source(audio=not rtsp)
+        assert not stopped.is_set()
+        await live.close_source(audio=rtsp)
+        assert stopped.is_set()
+        assert live._target_task is None
+        assert live._opening is None
+        token.assert_not_awaited()
+        open_session.assert_awaited_once()
+
+
+@pytest.mark.parametrize("keep", ["reader", "preload", "active"])
+async def test_remaining_source_can_finish_reconnecting(
+    live: TendLiveStream, open_session: AsyncMock, keep: str
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def wake() -> TendCameraTarget:
+        started.set()
+        await release.wait()
+        return TARGET
+
+    live._prepare_on_disconnect = True
+    original = await live._subscribe(rtsp=True)
+    await live.prepare_for_playback(
+        preload_enabled=lambda: keep == "preload", playback_active=lambda: keep == "active"
+    )
+    live._target_supplier = prepare = AsyncMock(side_effect=wake)
+    open_session.return_value.ended = True
+    live._on_frame(b"")
+    live._unsubscribe(original)
+    open_session.return_value = MagicMock(ended=False, close=AsyncMock())
+    async with asyncio.timeout(2):
+        await started.wait()
+        retry = asyncio.create_task(live._subscribe(rtsp=keep != "reader"))
+        await asyncio.sleep(0)
+        opening = live._opening
+        assert opening is not None
+        if keep != "reader":
+            retry.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await retry
+        await live.close_source(audio=True)
+        release.set()
+        await opening.task
+        if keep == "reader":
+            live._unsubscribe(await retry)
+        prepare.assert_awaited_once()
+        assert open_session.await_count == 2
+
+
 async def test_removal_cancels_preparation_before_any_retry_subscribes(
     open_session: AsyncMock,
 ) -> None:
