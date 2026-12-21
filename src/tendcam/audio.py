@@ -105,6 +105,7 @@ class TendAudio:
         self._playout = AudioPlayout(self._broadcast)
         self._task: asyncio.Task[None] | None = None
         self._retry_at: float | None = None
+        self._retry_used = False
         self._transport: MediaTransport | None = None
         self._speaker: AudioSink | None = None
         self._talkback: Talkback | None = None
@@ -152,6 +153,7 @@ class TendAudio:
 
     def _broadcast(self, frame: AudioFrame) -> None:
         if self._last_audio is None:
+            self._retry_used = False
             _LOGGER.debug("TC camera is sending G.711 audio")
         self._last_audio = time.monotonic()
         for sink in tuple(self._listeners):
@@ -185,7 +187,8 @@ class TendAudio:
         self._speaker = None
 
     async def _run(self) -> None:
-        for _ in range(2):
+        self._retry_used = False
+        while self._listeners and not self._closed:
             if self._retry_at is not None:
                 await asyncio.sleep(max(0.0, self._retry_at - time.monotonic()))
                 self._retry_at = None
@@ -197,6 +200,9 @@ class TendAudio:
                 if not isinstance(error, (OSError, TendUdpTimeout, TendSignalingTimeout)):
                     return
                 self._retry_at = time.monotonic() + _RETRY_DELAY
+                if self._retry_used:
+                    return
+                self._retry_used = True
 
     async def _wait_for_audio_timeout(self) -> None:
         started = time.monotonic()

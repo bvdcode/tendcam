@@ -242,7 +242,7 @@ async def test_listeners_share_one_audio_retry_after_udp_failure(failure: str) -
 
 
 @pytest.mark.parametrize("initial_audio", [False, True])
-async def test_missing_audio_releases_microphone_and_retries_once(initial_audio: bool) -> None:
+async def test_audio_recovery_rearms_one_retry_after_playback_resumes(initial_audio: bool) -> None:
     connection = MagicMock()
     connection.request = AsyncMock(return_value=("id", CxsPacket(411, source=b"rtp://relay:1234")))
     started = asyncio.Event()
@@ -272,18 +272,23 @@ async def test_missing_audio_releases_microphone_and_retries_once(initial_audio:
                 audio._receive(RtpRecord(1, 160, 17, SAMPLES))
                 audio.speak(first, SAMPLES)
                 assert audio._talkback is not None
-            await asyncio.wait_for(started.wait(), 1)
-            transport.close.assert_called_once()
-            assert audio._talkback is None
-            audio.speak(first, SAMPLES)
-            assert audio._talkback is None
-            audio._receive(RtpRecord(1, 160, 17, bytes(160)))
-            for sink in (first, second):
-                sink.assert_called_with(AudioFrame(bytes(160)))
+            for attempt, samples in enumerate((bytes(160), SAMPLES), start=1):
+                await asyncio.wait_for(started.wait(), 1)
+                started.clear()
+                assert transport.close.call_count == attempt
+                assert audio._talkback is None
+                audio.speak(first, SAMPLES)
+                assert audio._talkback is None
+                audio._receive(RtpRecord(1, 160, 17, samples))
+                for sink in (first, second):
+                    sink.assert_called_with(AudioFrame(samples))
+                audio.speak(first, SAMPLES)
+                assert audio._talkback is not None
             assert audio._task is not None
             await asyncio.wait_for(audio._task, 1)
-            assert connection.request.await_count == 2
-            assert transport.close.call_count == 2
+            assert audio._talkback is None
+            assert connection.request.await_count == 4
+            assert transport.close.call_count == 4
         finally:
             await audio.close()
 
