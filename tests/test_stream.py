@@ -451,3 +451,40 @@ async def test_stream_reports_session_and_first_keyframe(
     assert events.pop() == ("error", "VideoEnded")
     live._unsubscribe(viewer)
     assert events.pop() == ("consumers", 0)
+
+
+async def test_settings_change_preserves_playback_and_shortens_idle_deadline(
+    live: TendLiveStream, open_session: AsyncMock
+) -> None:
+    video_url = await live.source_url()
+    audio_url = await live.source_url(audio=True)
+    viewer = await live._subscribe(rtsp=True)
+    live._on_frame(SPS + PPS + IDR)
+    live._unsubscribe(viewer)
+    initial = live._idle_timer
+    assert initial is not None
+    snapshot, report = MagicMock(), MagicMock()
+    live.update_camera_settings(
+        idle_seconds=20, prepare_on_disconnect=True, on_snapshot=snapshot, on_diagnostic=report
+    )
+    assert initial.cancelled()
+    assert live._idle_timer is not None
+    assert live._idle_timer.when() == pytest.approx(initial.when() - 40, abs=0.01)
+    report.assert_any_call("first_frame", live._first_frame_seconds)
+    assert await live.source_url() == video_url
+    assert await live.source_url(audio=True) == audio_url
+    viewer = await live._subscribe()
+    live._on_frame(SPS + PPS + IDR)
+    snapshot.assert_called_once_with(SPS + PPS + IDR)
+    report.assert_any_call("consumers", 1)
+    report.reset_mock()
+    live.update_camera_settings(
+        idle_seconds=None, prepare_on_disconnect=False, on_snapshot=None, on_diagnostic=None
+    )
+    live._on_frame(SPS + PPS + IDR)
+    live._unsubscribe(viewer)
+    assert live.snapshot_frame is None
+    snapshot.assert_called_once()
+    report.assert_not_called()
+    open_session.assert_awaited_once()
+    open_session.return_value.close.assert_not_awaited()

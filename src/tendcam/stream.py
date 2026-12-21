@@ -102,6 +102,7 @@ class TendLiveStream:
         self._on_diagnostic = on_diagnostic
         self._last_media_path = "unknown"
         self._first_frame_started: float | None = None
+        self._first_frame_seconds: float | None = None
         self._target_supplier = target_supplier
         self._target_task: asyncio.Future[TendCameraTarget] | None = None
         self._preparation_error: str | None = None
@@ -131,6 +132,49 @@ class TendLiveStream:
         self._idle_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    def update_camera_settings(
+        self,
+        *,
+        idle_seconds: float | None,
+        prepare_on_disconnect: bool,
+        on_snapshot: Callable[[bytes], None] | None,
+        on_diagnostic: Callable[[str, str | int | float | None], None] | None,
+    ) -> None:
+        """Apply new camera metadata without replacing the local playback URLs."""
+        previous_timeout = self._idle_timeout
+        self._idle_seconds = idle_seconds
+        self._prepare_on_disconnect = prepare_on_disconnect
+        self._on_snapshot = on_snapshot
+        if on_snapshot is None:
+            self._snapshot_frame = None
+        diagnostics_enabled = self._on_diagnostic is None and on_diagnostic is not None
+        self._on_diagnostic = on_diagnostic
+
+        opening = self._opening
+        if opening is not None and not prepare_on_disconnect:
+            opening.rtsp_retry_until = 0.0
+        if self._idle_timer is not None:
+            deadline = self._idle_timer.when() + min(0.0, self._idle_timeout - previous_timeout)
+            if opening is not None and opening.rtsp_retry is not None:
+                deadline = min(deadline, opening.rtsp_retry_until)
+            self._cancel_idle_close()
+            self._idle_timer = asyncio.get_running_loop().call_at(deadline, self._start_idle_close)
+
+        if diagnostics_enabled and (
+            (
+                opening is not None
+                and not opening.task.done()
+                and self._first_frame_started is not None
+            )
+            or (self._session is not None and not self._session.ended)
+        ):
+            self._report("start")
+            self._last_media_path = "unknown"
+            self._report_media_path()
+            if self._first_frame_seconds is not None:
+                self._report("first_frame", self._first_frame_seconds)
+            self._report("consumers", len(self._viewers))
 
     @property
     def snapshot_frame(self) -> bytes | None:
@@ -277,6 +321,7 @@ class TendLiveStream:
     async def _start_session(self, *, reconnecting: bool) -> None:
         self._last_media_path = "unknown"
         self._first_frame_started = time.monotonic()
+        self._first_frame_seconds = None
         self._report("start")
         try:
             async with asyncio.timeout(_OPEN_TIMEOUT):
@@ -437,7 +482,8 @@ class TendLiveStream:
                 self._pps = nal
         keyframe = 5 in types and self._sps is not None and self._pps is not None
         if keyframe and self._first_frame_started is not None:
-            self._report("first_frame", round(time.monotonic() - self._first_frame_started, 3))
+            self._first_frame_seconds = round(time.monotonic() - self._first_frame_started, 3)
+            self._report("first_frame", self._first_frame_seconds)
             self._first_frame_started = None
             self._fast_retry_used = False
         video = self._stamp_picture(units)

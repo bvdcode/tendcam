@@ -56,7 +56,7 @@ async def test_direct_rtsp_reuses_the_first_keypad_wake(
         open_session.assert_awaited_once()
 
 
-@pytest.mark.parametrize("cleanup", ["idle", "remove", "shutdown"])
+@pytest.mark.parametrize("cleanup", ["idle", "remove", "shutdown", "disable"])
 async def test_abandoned_rtsp_keypad_wake_is_bounded(
     live: TendLiveStream, open_session: AsyncMock, cleanup: str
 ) -> None:
@@ -88,6 +88,10 @@ async def test_abandoned_rtsp_keypad_wake_is_bounded(
             await live.close_source(audio=True)
         elif cleanup == "shutdown":
             await live.close()
+        elif cleanup == "disable":
+            live.update_camera_settings(
+                idle_seconds=None, prepare_on_disconnect=False, on_snapshot=None, on_diagnostic=None
+            )
         await asyncio.wait((opening.task,))
         assert cancelled.is_set()
         assert live._opening is None
