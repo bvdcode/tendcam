@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
 
 from aiohttp import web
 
+from . import video
 from .http_video import HttpVideoServer
 from .packets import VideoFrame, nals
 from .protocol import CameraTargetSupplier, TendCameraTarget, TendStreamError
-from .rtp import VIDEO_CLOCK_RATE
 from .rtsp import RtspClient, RtspServer
 from .session import TendSession
 from .signaling import TendConfig
@@ -22,7 +21,6 @@ from .viewer import Viewer
 
 _LOGGER = logging.getLogger(__name__)
 _IDLE_SECONDS = 60
-_FRAME_TIMEOUT = 30
 _PREPARATION_RETRY_DELAY = 30.0
 _OPEN_TIMEOUT = 60.0
 
@@ -97,12 +95,8 @@ class TendLiveStream:
     ) -> None:
         self._config = config
         self._idle_seconds = idle_seconds
-        self._on_snapshot = on_snapshot
-        self._snapshot_frame: bytes | None = None
         self._on_diagnostic = on_diagnostic
         self._last_media_path = "unknown"
-        self._first_frame_started: float | None = None
-        self._first_frame_seconds: float | None = None
         self._target_supplier = target_supplier
         self._target_task: asyncio.Future[TendCameraTarget] | None = None
         self._preparation_error: str | None = None
@@ -122,12 +116,8 @@ class TendLiveStream:
         self._opening: _Opening | None = None
         self._session: TendSession | None = None
         self._frame_timer: asyncio.TimerHandle | None = None
-        self._frame_deadline = 0.0
-        self._keyframe_deadline = 0.0
         self._viewers: set[Viewer] = set()
-        self._sps: bytes | None = None
-        self._pps: bytes | None = None
-        self._picture_timestamp: int | None = None
+        self._video = video.VideoFeed(self._viewers, on_snapshot, self._first_frame)
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -145,9 +135,7 @@ class TendLiveStream:
         previous_timeout = self._idle_timeout
         self._idle_seconds = idle_seconds
         self._prepare_on_disconnect = prepare_on_disconnect
-        self._on_snapshot = on_snapshot
-        if on_snapshot is None:
-            self._snapshot_frame = None
+        self._video.set_snapshot_handler(on_snapshot)
         diagnostics_enabled = self._on_diagnostic is None and on_diagnostic is not None
         self._on_diagnostic = on_diagnostic
 
@@ -162,24 +150,20 @@ class TendLiveStream:
             self._idle_timer = asyncio.get_running_loop().call_at(deadline, self._start_idle_close)
 
         if diagnostics_enabled and (
-            (
-                opening is not None
-                and not opening.task.done()
-                and self._first_frame_started is not None
-            )
+            (opening is not None and not opening.task.done() and self._video.waiting_for_keyframe)
             or (self._session is not None and not self._session.ended)
         ):
             self._report("start")
             self._last_media_path = "unknown"
             self._report_media_path()
-            if self._first_frame_seconds is not None:
-                self._report("first_frame", self._first_frame_seconds)
+            if self._video.first_frame_seconds is not None:
+                self._report("first_frame", self._video.first_frame_seconds)
             self._report("consumers", len(self._viewers))
 
     @property
     def snapshot_frame(self) -> bytes | None:
         """Return the last complete frame retained for a preview-enabled camera."""
-        return self._snapshot_frame
+        return self._video.snapshot
 
     async def source_url(self, *, audio: bool = False) -> str:
         """Start only the requested loopback source, without opening the camera."""
@@ -320,8 +304,7 @@ class TendLiveStream:
 
     async def _start_session(self, *, reconnecting: bool) -> None:
         self._last_media_path = "unknown"
-        self._first_frame_started = time.monotonic()
-        self._first_frame_seconds = None
+        self._video.begin()
         self._report("start")
         try:
             async with asyncio.timeout(_OPEN_TIMEOUT):
@@ -359,10 +342,9 @@ class TendLiveStream:
             lan_only=self._lan_only,
             fallback_target_supplier=self._fallback_target_supplier,
         )
-        loop = asyncio.get_running_loop()
-        self._frame_deadline = loop.time() + _FRAME_TIMEOUT
-        self._keyframe_deadline = self._frame_deadline
-        self._frame_timer = loop.call_at(self._frame_deadline, self._check_frames, self._session)
+        self._frame_timer = asyncio.get_running_loop().call_at(
+            self._video.start_deadline(), self._check_frames, self._session
+        )
 
     def _check_frames(self, session: TendSession, *, joining: bool = False) -> None:
         if self._session is not session or self._closed or session.ended:
@@ -370,14 +352,7 @@ class TendLiveStream:
         if self._frame_timer is not None:
             self._frame_timer.cancel()
         loop = asyncio.get_running_loop()
-        if not joining and self._viewers and not any(v.video for v in self._viewers):
-            self._frame_timer = loop.call_later(_FRAME_TIMEOUT, self._check_frames, session)
-            return
-        deadline = self._frame_deadline
-        if (joining or self._viewers) and not any(
-            v.ready and not v.closed.is_set() for v in self._viewers
-        ):
-            deadline = self._keyframe_deadline
+        deadline = self._video.deadline(joining=joining)
         if loop.time() < deadline:
             self._frame_timer = loop.call_at(deadline, self._check_frames, session)
             return
@@ -433,7 +408,7 @@ class TendLiveStream:
                 self._reconnect_until = self._preparation_retry_at + self._idle_timeout
             return
         if not stalled and not self._viewers:
-            self._fast_retry_used = self._first_frame_started is not None
+            self._fast_retry_used = self._video.waiting_for_keyframe
             return
         self._fast_retry_used = True
         self._reconnect_until = monotonic() + self._idle_timeout
@@ -453,16 +428,9 @@ class TendLiveStream:
                 self._last_media_path = path
                 self._report("transport", path)
 
-    def _stamp_picture(self, units: tuple[tuple[int, bytes], ...]) -> VideoFrame:
-        if self._picture_timestamp is None:
-            ticks = time.monotonic_ns() * VIDEO_CLOCK_RATE // 1_000_000_000
-            self._picture_timestamp = ticks & 0xFFFFFFFF
-        video = VideoFrame(self._picture_timestamp, units)
-        if video.ends_picture:
-            self._picture_timestamp = None
-            if self._frame_timer is not None and self._first_frame_started is None:
-                self._frame_deadline = asyncio.get_running_loop().time() + _FRAME_TIMEOUT
-        return video
+    def _first_frame(self, elapsed: float) -> None:
+        self._report("first_frame", elapsed)
+        self._fast_retry_used = False
 
     def _on_frame(self, frame: bytes) -> None:
         if not frame:
@@ -471,40 +439,9 @@ class TendLiveStream:
         if self._session is not None and self._session.ended:
             return
         units = nals(frame)
-        types = {kind for kind, _ in units}
-        if not types:
-            return
-        self._report_media_path()
-        for kind, nal in units:
-            if kind == 7:
-                self._sps = nal
-            elif kind == 8:
-                self._pps = nal
-        keyframe = 5 in types and self._sps is not None and self._pps is not None
-        if keyframe and self._first_frame_started is not None:
-            self._first_frame_seconds = round(time.monotonic() - self._first_frame_started, 3)
-            self._report("first_frame", self._first_frame_seconds)
-            self._first_frame_started = None
-            self._fast_retry_used = False
-        video = self._stamp_picture(units)
-        if keyframe:
-            self._keyframe_deadline = self._frame_deadline
-        self._capture_snapshot(frame, types)
-        for viewer in self._viewers:
-            viewer.feed(video, types, sps=self._sps, pps=self._pps)
-
-    def _capture_snapshot(self, frame: bytes, types: set[int]) -> None:
-        if self._on_snapshot is None or 5 not in types or not self._sps or not self._pps:
-            return
-        snapshot = (
-            (self._sps if 7 not in types else b"") + (self._pps if 8 not in types else b"") + frame
-        )
-        if len(snapshot) <= 3_000_000:
-            self._snapshot_frame = snapshot
-            try:
-                self._on_snapshot(snapshot)
-            except Exception as error:
-                _LOGGER.debug("Camera preview callback failed: %s", type(error).__name__)
+        if units:
+            self._report_media_path()
+            self._video.feed(frame, units)
 
     async def _handle_http(self, request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(
@@ -521,7 +458,7 @@ class TendLiveStream:
             raise web.HTTPServiceUnavailable() from error
         try:
             await response.prepare(request)
-            await viewer.write_to(send, stall_limit=_FRAME_TIMEOUT)
+            await viewer.write_to(send, stall_limit=video.FRAME_TIMEOUT)
         except (ConnectionError, TimeoutError):
             _LOGGER.debug("Local HTTP video reader disconnected")
         finally:
@@ -537,7 +474,7 @@ class TendLiveStream:
             if not viewer.video:
                 await viewer.closed.wait()
                 return
-            await viewer.write_to(client.send_video, stall_limit=_FRAME_TIMEOUT)
+            await viewer.write_to(client.send_video, stall_limit=video.FRAME_TIMEOUT)
         except (OSError, TendStreamError, ValueError) as error:
             if viewer is not None and isinstance(error, OSError):
                 return
@@ -634,8 +571,7 @@ class TendLiveStream:
             await self._session.close()
             self._session = None
             self._report("end")
-        self._sps = self._pps = None
-        self._picture_timestamp = None
+        self._video.reset()
 
     async def close(self) -> None:
         """Close the stream before propagating cancellation."""

@@ -140,7 +140,7 @@ def test_separate_sps_pps_and_sei_share_the_picture_timestamp() -> None:
     viewer.ready = True
     stream._viewers.add(viewer)
     units = (b"\x67s", b"\x68p", b"\x06e", b"\x65i", b"\x41p")
-    with patch("tendcam.stream.time") as clock:
+    with patch("tendcam.video.time") as clock:
         clock.monotonic_ns.side_effect = [1_000_000_000, 2_000_000_000]
         for nal in units:
             stream._on_frame(b"\0\0\1" + nal)

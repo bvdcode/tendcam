@@ -168,7 +168,7 @@ async def test_audio_tracks_survive_missing_video_keyframes(
         if video:
             live._on_frame(SPS + PPS + IDR)
             await video.video(3)
-        with patch("tendcam.stream._FRAME_TIMEOUT", 0.12):
+        with patch("tendcam.video.FRAME_TIMEOUT", 0.12):
             listener = await clients.play(url, tracks=tracks)
             sink = session.audio.subscribe.call_args.args[0]
             for _ in range(5):
@@ -296,7 +296,7 @@ async def test_stalled_and_live_viewers_keep_the_same_picture_times(live: TendLi
 
     track = RtpTrack(0)
     times: list[int] = []
-    with patch("tendcam.stream.time") as clock:
+    with patch("tendcam.video.time") as clock:
         for i, frame in enumerate([SPS + PPS + IDR, PFRAME, PFRAME, PFRAME]):
             clock.monotonic_ns.return_value = 1_000_000_000 + i * 50_000_000
             live._on_frame(frame)
@@ -470,7 +470,7 @@ async def test_settings_change_preserves_playback_and_shortens_idle_deadline(
     assert initial.cancelled()
     assert live._idle_timer is not None
     assert live._idle_timer.when() == pytest.approx(initial.when() - 40, abs=0.01)
-    report.assert_any_call("first_frame", live._first_frame_seconds)
+    report.assert_any_call("first_frame", live._video.first_frame_seconds)
     assert await live.source_url() == video_url
     assert await live.source_url(audio=True) == audio_url
     viewer = await live._subscribe()

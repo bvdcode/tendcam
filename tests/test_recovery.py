@@ -97,7 +97,7 @@ async def test_disconnects_before_rtsp_joins_also_limit_preload_retries(
 async def test_no_frames_discards_stalled_session(
     live: TendLiveStream, open_session: AsyncMock
 ) -> None:
-    with patch("tendcam.stream._FRAME_TIMEOUT", 0.01):
+    with patch("tendcam.video.FRAME_TIMEOUT", 0.01):
         async with RtspViewers() as client:
             response = await client.play(await live.source_url(audio=True))
             assert await asyncio.wait_for(response.reader.read(), 1) == b""
@@ -117,7 +117,7 @@ async def test_short_rtsp_readers_cannot_keep_a_stalled_session_alive(
     previous = open_session.return_value
     previous.close.side_effect = closed.set
     url = await live.source_url(audio=True)
-    with patch("tendcam.stream._FRAME_TIMEOUT", 0.5):
+    with patch("tendcam.video.FRAME_TIMEOUT", 0.5):
         async with RtspViewers() as clients:
             for _ in range(4):
                 client = await clients.play(url)
