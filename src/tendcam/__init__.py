@@ -3,7 +3,8 @@
 from .protocol import TendCameraTarget, TendStreamError
 from .session import TendSession
 from .signaling import TendConfig
-from .stream import TendLiveStream, TendSourceError
+from .startup import TendSourceError
+from .stream import TendLiveStream
 
 __all__ = [
     "TendCameraTarget",
