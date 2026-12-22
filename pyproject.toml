@@ -22,10 +22,12 @@ Issues = "https://github.com/bvdcode/tendcam/issues"
 
 [project.optional-dependencies]
 test = [
+  "build>=1.5,<2",
   "mypy>=2.3,<3",
   "pytest>=9,<10",
   "pytest-asyncio>=1.4,<2",
   "ruff>=0.17,<0.18",
+  "twine>=6.2,<8",
 ]
 
 [tool.setuptools.packages.find]

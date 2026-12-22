@@ -1,5 +1,11 @@
 # tendcam
 
+[![Release](https://github.com/bvdcode/tendcam/actions/workflows/publish.yml/badge.svg)](https://github.com/bvdcode/tendcam/actions/workflows/publish.yml)
+[![PyPI](https://img.shields.io/pypi/v/tendcam.svg)](https://pypi.org/project/tendcam/)
+[![Python](https://img.shields.io/pypi/pyversions/tendcam.svg)](https://pypi.org/project/tendcam/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Support on Ko-fi](https://img.shields.io/badge/Support_on_Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/bvdcode)
+
 An asyncio client for Tend TC cameras. It shares one camera session
 between local HTTP and RTSP readers. The default HTTP source delivers the
 original H.264 video.
