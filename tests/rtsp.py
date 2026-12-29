@@ -67,7 +67,12 @@ class RtspViewers(AsyncExitStack):
     """Manage separate playback connections."""
 
     async def play(
-        self, url: str, *, tracks: tuple[str, ...] = ("video",), start: bool = True
+        self,
+        url: str,
+        *,
+        tracks: tuple[str, ...] = ("video",),
+        start: bool = True,
+        backchannel: bool | None = None,
     ) -> Viewer:
         """Request only the selected tracks."""
         parts = urlsplit(url)
@@ -76,7 +81,9 @@ class RtspViewers(AsyncExitStack):
         client = Viewer(reader, writer)
         self.callback(client.close)
         headers = ""
-        if "audio" in tracks or "speaker" in tracks:
+        if backchannel is None:
+            backchannel = "audio" in tracks or "speaker" in tracks
+        if backchannel:
             headers = "Require: www.onvif.org/ver20/backchannel\r\n"
         await client.request("DESCRIBE", url, headers)
         if client.status != 200:

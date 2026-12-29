@@ -50,9 +50,10 @@ least 30 seconds before trying to prepare the target again.
 ## Two-way audio
 
 Use `await stream.source_url(audio=True)` for an RTSP source on loopback.
-An ONVIF backchannel client such as go2rtc can negotiate the camera and
-microphone tracks over TCP. Both use G.711 µ-law at 8 kHz. Clients without
-the backchannel request receive H.264 only.
+An RTSP client can receive the camera microphone by selecting the `audio`
+track. An ONVIF backchannel client such as go2rtc can additionally negotiate
+the `speaker` track for microphone input. Both use G.711 µ-law at 8 kHz.
+Clients that select only video receive H.264 only.
 
 An audio subscription starts when the first client selects an audio track.
 The speaker opens only after receiving camera audio and microphone samples.
