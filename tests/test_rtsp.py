@@ -52,7 +52,8 @@ async def test_rtsp_viewers_share_video_and_route_microphone_input_to_the_speake
             async with RtspViewers() as clients:
                 url = await stream.source_url(audio=True)
                 video = await clients.play(url)
-                assert b"m=audio" not in video.sdp
+                assert b"m=audio" in video.sdp
+                assert b"control:speaker" not in video.sdp
                 audio.subscribe.assert_not_called()
                 viewer = await clients.play(url, tracks=("video", "audio", "speaker"))
                 opened.assert_awaited_once()
@@ -72,6 +73,36 @@ async def test_rtsp_viewers_share_video_and_route_microphone_input_to_the_speake
                 await stream.close()
                 audio.unsubscribe.assert_called_once_with(sink)
                 session.close.assert_awaited_once()
+    finally:
+        await stream.close()
+
+
+async def test_plain_rtsp_client_can_receive_camera_audio() -> None:
+    session = MagicMock(ended=False, close=AsyncMock())
+    stream = TendLiveStream(
+        AsyncMock(return_value=TendCameraTarget(destination="alias:camera")),
+        AsyncMock(return_value="test"),
+        config=TEND_CONFIG,
+    )
+    audio = session.audio
+    try:
+        with patch.object(
+            TendSession, "open", new_callable=AsyncMock, return_value=session
+        ) as opened:
+            async with RtspViewers() as clients:
+                viewer = await clients.play(
+                    await stream.source_url(audio=True),
+                    tracks=("video", "audio"),
+                    backchannel=False,
+                )
+                assert b"a=recvonly\r\na=control:audio" in viewer.sdp
+                assert b"control:speaker" not in viewer.sdp
+                opened.assert_awaited_once()
+                audio.subscribe.assert_called_once()
+                sink = audio.subscribe.call_args.args[0]
+                sink(AudioFrame(b"camera"))
+                channel, packet = await asyncio.wait_for(viewer.packet(), 1)
+                assert channel == 2 and microphone_samples(packet) == b"camera"
     finally:
         await stream.close()
 

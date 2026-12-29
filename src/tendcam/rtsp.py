@@ -1,4 +1,4 @@
-"""Loopback RTSP over TCP with an ONVIF microphone backchannel for go2rtc."""
+"""Loopback RTSP over TCP with camera audio and an ONVIF microphone backchannel."""
 
 from __future__ import annotations
 
@@ -24,10 +24,8 @@ _VIDEO_SDP = (
     "a=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
     "a=fmtp:96 packetization-mode=1\r\na=control:video\r\n"
 )
-_AUDIO_SDP = (
-    "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=recvonly\r\na=control:audio\r\n"
-    "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:speaker\r\n"
-)
+_AUDIO_SDP = "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=recvonly\r\na=control:audio\r\n"
+_SPEAKER_SDP = "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:speaker\r\n"
 type Playback = Callable[[RtspClient], Coroutine[object, object, None]]
 
 
@@ -78,9 +76,8 @@ class RtspClient:
 
     def _setup(self, seq: str, track: str, transport: str) -> None:
         match = re.fullmatch(r"RTP/AVP/TCP;unicast;interleaved=(\d{1,3})-(\d{1,3})", transport)
-        if not match or track not in (
-            ("video", "audio", "speaker") if self._backchannel else ("video",)
-        ):
+        allowed_tracks = ("video", "audio", "speaker") if self._backchannel else ("video", "audio")
+        if not match or track not in allowed_tracks:
             self._reply(seq, "461 Unsupported Transport")
             return
         channel, control = map(int, match.groups())
@@ -141,10 +138,13 @@ class RtspClient:
                     return False
                 self._backchannel = _BACKCHANNEL in headers.get("require", "")
                 port = self._writer.get_extra_info("sockname")[1]
+                body = _VIDEO_SDP + _AUDIO_SDP
+                if self._backchannel:
+                    body += _SPEAKER_SDP
                 self._reply(
                     seq,
                     headers=f"Content-Base: rtsp://127.0.0.1:{port}{self._path}/\r\n",
-                    body=_VIDEO_SDP + (_AUDIO_SDP if self._backchannel else ""),
+                    body=body,
                 )
             case "SETUP" if not self._playing:
                 self._setup(seq, path.rsplit("/", 1)[-1], headers.get("transport", ""))
